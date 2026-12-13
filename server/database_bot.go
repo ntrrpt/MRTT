@@ -300,9 +300,8 @@ var (
 var serverWrapKeys = newWrapKeyStore()
 
 const (
-	passChars             = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
-	generatedPasswordLen  = 16
-	maxGeneratedPasswords = 10
+	passChars            = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
+	generatedPasswordLen = 16
 )
 
 func generatePassword() (string, error) {

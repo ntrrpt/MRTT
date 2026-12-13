@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -181,5 +182,44 @@ func TestSharedSubscriptionAdmissionReservesOneDeviceAcrossNodes(t *testing.T) {
 	}
 	if len(subscriptionDevices(db, "shared")) != 1 {
 		t.Fatal("expected one persisted subscriber device")
+	}
+}
+
+func TestIndependentPasswordsAndSubscriptionBeyondLegacyCaps(t *testing.T) {
+	oldDB, oldFile, oldKeys := db, dbFile, serverWrapKeys
+	t.Cleanup(func() { db, dbFile, serverWrapKeys = oldDB, oldFile, oldKeys; setAdminAPIToken("") })
+	dbFile = filepath.Join(t.TempDir(), "passwords.json")
+	db = &Database{Passwords: map[string]*PasswordEntry{}, Devices: map[string]*ClientDevice{}}
+	serverWrapKeys = newWrapKeyStore()
+	setAdminAPIToken("manage-token")
+	mux := http.NewServeMux()
+	registerAdminAPIRoutes(mux)
+	for i := 0; i < 12; i++ {
+		req := httptest.NewRequest("POST", "/admin/passwords", strings.NewReader("days=0&max_devices=2"))
+		req.Header.Set("Authorization", "Bearer manage-token")
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != 200 || len(db.Passwords) != i+1 {
+			t.Fatalf("create %d returned %d", i+1, w.Code)
+		}
+	}
+	var sources []string
+	for pass := range db.Passwords {
+		sources = append(sources, pass)
+	}
+	for i := 0; i < 200; i++ {
+		db.Passwords["existing"+strconv.Itoa(i)] = &PasswordEntry{Label: "Existing"}
+	}
+	save := map[string]any{"id": "many", "op": "save", "name": "Many", "sources": sources, "provider": "vk"}
+	adminCall(t, mux, "/admin/subscriptions", save)
+	adminCall(t, mux, "/admin/subscriptions", save)
+	if len(db.Passwords) != 224 {
+		t.Fatalf("expected 224 passwords, got %d", len(db.Passwords))
+	}
+	for _, pass := range sources {
+		if db.Passwords[pass] == nil || db.Passwords[pass].MaxDevices != 2 {
+			t.Fatal("original profile changed")
+		}
 	}
 }

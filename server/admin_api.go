@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
-	"fmt"
 	"net"
 	"net/http"
 	"strconv"
@@ -238,12 +237,6 @@ func handleAdminCreatePassword(w http.ResponseWriter, r *http.Request) {
 	if cleanupExpiredPasswordsLocked() > 0 {
 		saveDB()
 	}
-	if countStandalonePasswordsLocked() >= maxGeneratedPasswords {
-		dbMutex.Unlock()
-		writeAdminError(w, http.StatusConflict, fmt.Sprintf("password limit reached (max %d)", maxGeneratedPasswords))
-		return
-	}
-
 	newPass := ""
 	for i := 0; i < 10; i++ {
 		candidate, generateErr := generatePassword()

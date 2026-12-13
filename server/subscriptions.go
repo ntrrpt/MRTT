@@ -150,16 +150,6 @@ type managedSubscriptionView struct {
 	Devices []string                    `json:"devices"`
 }
 
-func countStandalonePasswordsLocked() int {
-	count := 0
-	for _, entry := range db.Passwords {
-		if entry != nil && entry.SubscriptionID == "" {
-			count++
-		}
-	}
-	return count
-}
-
 func subscriptionViewsLocked() []managedSubscriptionView {
 	views := make([]managedSubscriptionView, 0, len(db.Subscriptions))
 	for _, sub := range db.Subscriptions {
@@ -229,7 +219,7 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 		if in.Nodes == nil {
 			in.Nodes = current.Nodes
 		}
-		if !validName(in.Name) || len(in.Sources) > maxGeneratedPasswords ||
+		if !validName(in.Name) ||
 			len(in.Sources) == 0 && (in.Admission == nil || in.Admission.Endpoint != "") {
 			writeAdminError(w, http.StatusBadRequest, "invalid subscription name or members")
 			return
@@ -280,10 +270,6 @@ func handleAdminSubscriptions(w http.ResponseWriter, r *http.Request) {
 			seen[source] = true
 			pass := existing[source]
 			if pass == "" {
-				if len(next.Passwords) >= 210 {
-					writeAdminError(w, http.StatusConflict, "subscription profile limit reached")
-					return
-				}
 				var err error
 				pass, err = generatePassword()
 				if err != nil || pass == db.MainPassword || next.Passwords[pass] != nil {
