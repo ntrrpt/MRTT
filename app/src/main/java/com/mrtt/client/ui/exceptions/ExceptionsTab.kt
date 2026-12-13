@@ -139,6 +139,7 @@ fun ExceptionsTab() {
                     BypassRoutes.buildAllowedIps(raw, context)
                 }
                 bypassHint = when {
+                    result.geoErrors.isNotEmpty() -> result.geoErrors.take(2).joinToString("\n")
                     result.unresolved.isNotEmpty() ->
                         "Не резолвится: ${result.unresolved.take(2).joinToString()}"
                     result.truncated ->
@@ -750,6 +751,7 @@ fun ExceptionsTab() {
                                 if (chosen != BypassShare.Scope.Apps) {
                                     pane = ExceptionsPane.Routes
                                     bypassHint = when {
+                                        bypassBuild?.geoErrors?.isNotEmpty() == true -> bypassBuild.geoErrors.take(2).joinToString("\n")
                                         bypassBuild?.unresolved?.isNotEmpty() == true ->
                                             "Не резолвится: ${bypassBuild.unresolved.take(2).joinToString()}"
                                         bypassBuild?.truncated == true ->

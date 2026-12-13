@@ -5,6 +5,14 @@ import org.junit.Test
 
 class GeoDatTest {
     @Test
+    fun distinguishesMissingAndOversizedCategories() {
+        val db = byteArrayOf(10, 14, 10, 2, 82, 85, 18, 8, 10, 4, 10, 8, 0, 0, 16, 16)
+        assertEquals(null, GeoDat.entries(db, GeoKind.IP, "absent", 1))
+        val failure = runCatching { GeoDat.entries(db, GeoKind.IP, "ru", 0) }.exceptionOrNull()
+        assertEquals("Категория ru содержит больше 0 записей", failure?.message)
+    }
+
+    @Test
     fun readsIpv4CategoryAndNetwork() {
         val db = byteArrayOf(10, 14, 10, 2, 82, 85, 18, 8, 10, 4, 10, 8, 0, 0, 16, 16)
         assertEquals(setOf("ru"), GeoDat.tags(db))

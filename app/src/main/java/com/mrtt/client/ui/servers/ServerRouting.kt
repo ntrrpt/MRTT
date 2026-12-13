@@ -181,6 +181,9 @@ internal fun ServerRoutingSection(server: ManagedServer, servers: List<ManagedSe
                                 if (network) networks += value else domains += value
                             }
                         }
+                        require(networks.size + domains.size <= 20_000) {
+                            "В правиле больше 20 000 записей. Разделите категории на несколько правил."
+                        }
                         JSONObject().put("selectors", JSONArray(rule.selectors))
                             .put("networks", JSONArray(networks.toList())).put("domains", JSONArray(domains.toList()))
                     }

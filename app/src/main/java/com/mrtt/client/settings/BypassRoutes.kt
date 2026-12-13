@@ -63,6 +63,7 @@ object BypassRoutes {
         val truncated: Boolean,
         /** Краткие строки «host → ip, ip» для подсказки в UI. */
         val resolvedPreview: List<String> = emptyList(),
+        val geoErrors: List<String> = emptyList(),
     )
 
     fun parseRules(raw: String): List<String> {
@@ -173,6 +174,7 @@ object BypassRoutes {
             val rule: String,
             val cidrs: List<Ipv4Cidr>?,  // null = не домен / не резолвится
             val isDomain: Boolean,
+            val geoError: String? = null,
         )
 
         val ruleResults: List<RuleResult> = runBlocking(Dispatchers.IO) {
@@ -182,9 +184,16 @@ object BypassRoutes {
                     async {
                         val kind = GeoDatabases.kindOf(rule)
                         if (kind != null) {
-                            val resolved = runCatching {
-                                val entries = GeoDatabases(app).entries(rule,
+                            val entries = try {
+                                GeoDatabases(app).entries(rule,
                                     if (kind == GeoKind.IP) MAX_EXCLUDE_PREFIXES else 64)
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                return@async RuleResult(rule, null, false,
+                                    "$rule — " + (e.message ?: "Ошибка чтения геобазы"))
+                            }
+                            val resolved = runCatching {
                                 if (kind == GeoKind.IP) entries.mapNotNull(::parseCidr)
                                 else semaphore.withPermit {
                                     resolveHosts(goDnsArg, entries.flatMap { domainLookupHosts(it).orEmpty() }).toList()
@@ -212,7 +221,9 @@ object BypassRoutes {
         val resolvedPreview = mutableListOf<String>()
         var truncated = false
 
+        val geoErrors = ruleResults.mapNotNull { it.geoError }
         for (r in ruleResults) {
+            if (r.geoError != null) continue
             if (excludes.size >= MAX_EXCLUDE_PREFIXES) {
                 truncated = true
                 break
@@ -266,7 +277,7 @@ object BypassRoutes {
 
         if (allowed.isEmpty()) {
             Log.w(TAG, "Bypass rules excluded entire IPv4 space; falling back to 0.0.0.0/0")
-            return BuildResult("0.0.0.0/0", appliedExcludes, unresolved, true)
+            return BuildResult("0.0.0.0/0", appliedExcludes, unresolved, true, geoErrors = geoErrors)
         }
 
         Log.d(
@@ -279,6 +290,7 @@ object BypassRoutes {
             unresolved = unresolved,
             truncated = truncated,
             resolvedPreview = resolvedPreview,
+            geoErrors = geoErrors,
         )
     }
 

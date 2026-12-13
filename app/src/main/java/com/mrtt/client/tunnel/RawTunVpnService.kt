@@ -160,7 +160,7 @@ class RawTunVpnService : VpnService() {
         diag("Bypass routes raw setting: ${if (raw.isBlank()) "(empty)" else raw}")
         if (raw.isBlank()) return "0.0.0.0/0"
         val result = BypassRoutes.buildAllowedIps(raw, applicationContext)
-        diag("BypassRoutes.buildAllowedIps: excludeCount=${result.excludeCount} truncated=${result.truncated} unresolved=${result.unresolved}")
+        diag("BypassRoutes.buildAllowedIps: excludeCount=${result.excludeCount} truncated=${result.truncated} unresolved=${result.unresolved} geoErrors=${result.geoErrors}")
         if (result.unresolved.isNotEmpty()) {
             Log.w(TAG, "Bypass unresolved: ${result.unresolved.joinToString()}")
         }

@@ -210,6 +210,7 @@ internal class GeoDatabases(context: Context) {
         require(parts.size in 2..3)
         val kind = GeoKind.entries.first { it.prefix == parts.first() }
         val candidates = sources().filter { it.kind == kind && (parts.size == 2 || it.id == parts[1]) && installed(it) }
+        check(candidates.isNotEmpty()) { "Сначала загрузите базу ${kind.label}" }
         for (source in candidates) {
             val result = file(source).mapGeo { GeoDat.entries(it, kind, parts.last(), limit) }
             if (result != null) return result
@@ -333,7 +334,7 @@ internal object GeoDat {
                 }
             }
             results += result
-            check(results.size <= limit) { "Категория $tag превышает лимит маршрутов MRTT" }
+            check(results.size <= limit) { "Категория $tag содержит больше $limit записей" }
         }
         check(results.isNotEmpty()) { "В категории $tag нет поддерживаемых записей" }
         return results.toList()
