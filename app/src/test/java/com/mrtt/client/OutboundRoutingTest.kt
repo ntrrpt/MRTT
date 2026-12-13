@@ -10,6 +10,8 @@ import org.junit.Test
 class OutboundRoutingTest {
     @Test
     fun ordinaryDomainsAndAddressesCompileDifferently() {
+        assertEquals("*.ru" to false, compileRoutingSelector("*.ru"))
+        assertEquals("*.xn--p1ai" to false, compileRoutingSelector("*.рф"))
         assertEquals("*.2ip.io" to false, compileRoutingSelector("2ip.io"))
         assertEquals("2ip.io" to false, compileRoutingSelector("full:2ip.io"))
         assertEquals("*.xn--e1afmkfd.xn--p1ai" to false, compileRoutingSelector("пример.рф"))

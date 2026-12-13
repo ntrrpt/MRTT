@@ -40,6 +40,8 @@ private const val ROUTING_BLOCK = "block"
 private val ipv4Shape = Regex("[0-9.]+(?:/[0-9]+)?(?:-[0-9.]+)?")
 private val routingHostname = Regex("(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
+private val routingZone = Regex("[a-z]{2,63}|xn--[a-z0-9][a-z0-9-]{0,57}[a-z0-9]")
+
 internal fun compileRoutingSelector(selector: String): Pair<String, Boolean> {
     val exact = selector.startsWith("full:")
     val host = selector.removePrefix("full:").removePrefix("domain:").removePrefix("*.")
@@ -47,7 +49,8 @@ internal fun compileRoutingSelector(selector: String): Pair<String, Boolean> {
     require(':' !in host) { "Неизвестный тип правила или IPv6-адрес: $selector" }
     val ascii = runCatching { IDN.toASCII(host.removeSuffix("."), IDN.USE_STD3_ASCII_RULES) }
         .getOrDefault("").lowercase(Locale.ROOT)
-    require(ascii.length <= 253 && routingHostname.matches(ascii)) { "Некорректный домен: $selector" }
+    val zone = (selector.startsWith("*.") || selector.startsWith("domain:")) && routingZone.matches(ascii)
+    require(ascii.length <= 253 && (routingHostname.matches(ascii) || zone)) { "Некорректный домен: $selector" }
     return (if (exact) ascii else "*.$ascii") to false
 }
 

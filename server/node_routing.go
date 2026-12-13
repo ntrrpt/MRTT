@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -36,6 +37,9 @@ type nodeRoutingProfile struct {
 	Rules []nodeRoute `json:"rules"`
 }
 
+// GeoSite suffixes include whole zones such as *.ru and *.xn--p1ai.
+var routingZonePattern = regexp.MustCompile(`^\*\.(?:[a-z]{2,63}|xn--[a-z0-9][a-z0-9-]{0,57}[a-z0-9])$`)
+
 func (s exitSettings) validateRouting() error {
 	ids := map[string]bool{}
 	if len(s.RoutingProfiles) > 32 {
@@ -59,7 +63,7 @@ func (s exitSettings) validateRouting() error {
 			}
 			for _, domain := range rule.Domains {
 				host := strings.TrimPrefix(domain, "*.")
-				if len(host) > 253 || !routingDomainPattern.MatchString(host) {
+				if len(host) > 253 || (!routingDomainPattern.MatchString(host) && !routingZonePattern.MatchString(domain)) {
 					return fmt.Errorf("invalid routing domain: %s", domain)
 				}
 			}
