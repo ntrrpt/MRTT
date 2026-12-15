@@ -524,7 +524,7 @@ func socksUDPPayload(packet []byte) ([]byte, bool) {
 
 // socksDial connects to the profile's SOCKS5 and authenticates.
 func socksDial(profile *localProxyProfile) (net.Conn, error) {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(profile.Port)), socksTimeout)
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("xray", strconv.Itoa(profile.Port)), socksTimeout)
 	if err != nil {
 		return nil, err
 	}
