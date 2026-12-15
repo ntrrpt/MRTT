@@ -313,7 +313,12 @@ func (r *nodeRoutingRuntime) observeDNS(packet []byte, reply bool) {
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			r.mu.Unlock()
+		}
+	}()
 	profile, known := r.profiles[key.client]
 	if !known {
 		return
@@ -342,6 +347,12 @@ func (r *nodeRoutingRuntime) observeDNS(packet []byte, reply bool) {
 		return
 	}
 	host := strings.ToLower(strings.TrimSuffix(message.Questions[0].Name.String(), "."))
+	// The reply reaches the client only after its addresses are in the set (the
+	// caller waits for this call), so the first packets already take the rule's
+	// route. All A records go to nft in one run, without holding r.mu: a CDN
+	// reply with many records used to fork nft once per record under the lock.
+	var batch strings.Builder
+	added := make(map[routingDNSAnswer]time.Time)
 	for index, rule := range profile.Rules {
 		if !slices.ContainsFunc(rule.Domains, func(pattern string) bool { return matchesRoutingDomain(pattern, host) }) {
 			continue
@@ -367,16 +378,34 @@ func (r *nodeRoutingRuntime) observeDNS(packet []byte, reply bool) {
 					}
 				}
 			}
-			if len(r.answers) >= 16384 {
-				return
+			if len(r.answers)+len(added) >= 16384 {
+				break
+			}
+			if _, dup := added[key]; dup {
+				continue
 			}
 			ttl := min(max(answer.Header.TTL, 1), 1800)
-			action := fmt.Sprintf("add element ip %s %s { %s . %s timeout %ds }\n",
+			fmt.Fprintf(&batch, "add element ip %s %s { %s . %s timeout %ds }\n",
 				nodeRoutingTable, set, key.client, key.address, ttl)
-			if nftNodeRouting(action) == nil {
-				r.answers[key] = now.Add(time.Duration(ttl) * time.Second)
-			}
+			added[key] = now.Add(time.Duration(ttl) * time.Second)
 		}
 		break // The first matching domain rule has priority over the rules below it.
+	}
+	if len(added) == 0 {
+		return
+	}
+	script := r.script
+	r.mu.Unlock()
+	locked = false
+	if nftNodeRouting(batch.String()) != nil {
+		return
+	}
+	r.mu.Lock()
+	locked = true
+	if r.script != script {
+		return // apply() rebuilt the table meanwhile: the elements may be gone.
+	}
+	for key, until := range added {
+		r.answers[key] = until
 	}
 }

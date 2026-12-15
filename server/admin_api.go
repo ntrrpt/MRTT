@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"log"
 	"net"
 	"net/http"
 	"strconv"
@@ -352,6 +353,11 @@ func handleAdminUpdatePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	view := toAdminPasswordView(pass, &updated)
 	dbMutex.Unlock()
+	if r.Form.Has("days") {
+		if err := syncBindingExpiry(turnBindingsPath, wrapKeyID(pass), updated.ExpiresAt, time.Now()); err != nil {
+			log.Printf("[TURN] Срок привязки конфига не обновлён: %v", err)
+		}
+	}
 
 	writeAdminJSON(w, http.StatusOK, view)
 }

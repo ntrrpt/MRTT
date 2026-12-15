@@ -270,6 +270,7 @@ func main() {
 	defer signal.Stop(sig)
 
 	initDB(*configDir, mainPasswordValue)
+	turnBindingsPath = *bindings
 	if *bindings != "" {
 		if err := migrateBindingKeys(*bindings); err != nil {
 			log.Printf("[TURN] Привязки по старым ссылкам не перенесены: %v", err)

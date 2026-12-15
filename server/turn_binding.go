@@ -295,7 +295,9 @@ func (grant bindingGrant) passwordActive() bool {
 	}
 	for password, entry := range db.Passwords {
 		if wrapKeyID(password) == grant.PasswordID {
-			return entry != nil && !entry.IsDeactivated && !isPasswordExpired(entry)
+			// Subscription members keep ExpiresAt 0: their term and on/off state
+			// come from the subscription and its source config.
+			return entry != nil && !accessExpiredLocked(entry) && !accessDisabledLocked(entry)
 		}
 	}
 	return false

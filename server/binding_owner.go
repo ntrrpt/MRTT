@@ -1,7 +1,6 @@
 package main
 
 import (
-
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -104,6 +103,48 @@ func (s *maxAccountStore) issueBindings(path string, input io.Reader) (map[strin
 		return nil, err
 	}
 	return result, nil
+}
+
+// turnBindingsPath is the registry the admin API keeps in step with config
+// lifetimes; empty when this server has no TURN bindings.
+var turnBindingsPath string
+
+// syncBindingExpiry gives a config's existing grants its new lifetime. Grants
+// carry their own expiry (capped at 365 days), so extending a config without
+// changing its accounts used to leave the old binding term in force.
+func syncBindingExpiry(path, passwordID string, expiresAt int64, now time.Time) error {
+	if path == "" || passwordID == "" {
+		return nil
+	}
+	lock, err := lockServerFile(path + ".lock")
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	registry, err := readBindingRegistry(path)
+	if err != nil {
+		return err
+	}
+	if !syncGrantExpiry(registry.Grants, passwordID, expiresAt, now) {
+		return nil
+	}
+	return writeBindingRegistry(path, registry)
+}
+
+func syncGrantExpiry(grants map[string]bindingGrant, passwordID string, expiresAt int64, now time.Time) bool {
+	until := now.Add(365 * 24 * time.Hour).Unix()
+	if expiresAt != 0 && expiresAt < until {
+		until = expiresAt
+	}
+	changed := false
+	for key, grant := range grants {
+		if grant.PasswordID == passwordID && grant.ExpiresAt != until {
+			grant.ExpiresAt = until
+			grants[key] = grant
+			changed = true
+		}
+	}
+	return changed
 }
 
 // bindingSecret is derived from the config password, so the app computes the same
