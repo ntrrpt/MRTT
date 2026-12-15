@@ -49,22 +49,34 @@ type dnsTunnel struct {
 // и раньше все запросы уходили в него до перезапуска всего клиента.
 const mdttStallFailures = 2
 
+// mdttStalled решает, пора ли перезапускать MDTT: таймаут запроса (90 с)
+// сам по себе значит зависший туннель, прочие отказы — только подряд.
+func mdttStalled(failures int, timeout bool) bool {
+	return timeout || failures >= mdttStallFailures
+}
+
 // noteResult учитывает исход запроса через туннель endpoint.
-func (t *dnsTunnel) noteResult(endpoint string, ok bool) {
+func (t *dnsTunnel) noteResult(endpoint string, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.endpoint != endpoint {
 		return // туннель уже перезапущен
 	}
-	if ok {
+	if err == nil {
 		t.failures = 0
 		return
 	}
-	if t.failures++; t.failures >= mdttStallFailures && t.kill != nil {
+	var netErr net.Error
+	timeout := errors.As(err, &netErr) && netErr.Timeout()
+	if t.failures++; mdttStalled(t.failures, timeout) && t.kill != nil {
 		log.Printf("[MDTT] Туннель не отвечает (%d запроса подряд) — перезапускаю MDTT", t.failures)
 		t.kill()
 		t.kill = nil
 		t.failures = 0
+		// Следующий запрос сразу поднимает новый MDTT, а не получает адрес
+		// убитого, пока его горутина ещё не закрыла done.
+		t.endpoint = ""
+		t.childDone = nil
 	}
 }
 

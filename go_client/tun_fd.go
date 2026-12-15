@@ -95,7 +95,13 @@ func recvTunFD(ctx context.Context, sockPath string) (*os.File, error) {
 	rawDiagf("recvTunFD: received fd=%d", fds[0])
 	// Подтверждение Android: без него отправка fd считалась успешной, даже
 	// если go_client его не принял, и повторной передачи уже не было.
+	// Android, не получивший его, повторит отправку: fd не принимаем, чтобы
+	// вызывающий снова открыл сокет, а не ждал fd, которого уже не будет.
 	_ = uc.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	_, _ = uc.Write([]byte{1})
+	if _, err := uc.Write([]byte{1}); err != nil {
+		unix.Close(fds[0])
+		rawDiagf("recvTunFD: подтверждение не отправлено: %v", err)
+		return nil, fmt.Errorf("tun-fd-sock ack: %w", err)
+	}
 	return os.NewFile(uintptr(fds[0]), "tun"), nil
 }

@@ -330,7 +330,7 @@ func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest)
 	resp, err := b.client.Do(req)
 	if b.dns != nil && ctx.Err() == nil {
 		// Любой HTTP-ответ значит, что туннель жив; сетевой отказ — нет.
-		b.dns.noteResult(endpoint, err == nil)
+		b.dns.noteResult(endpoint, err)
 	}
 	return resp, err
 }
