@@ -66,6 +66,8 @@ object TunnelManager {
     // Сессия (до Stop) хоть раз имела живых воркеров: временный отказ выдачи
     // TURN после этого — повод перезапуститься, а не выключить VPN.
     @Volatile private var sessionEverActive = false
+    // Лимит шага кредов, когда их получает ядро по привязке (0 — обычный путь).
+    @Volatile private var pipelineCredsTimeoutMs = 0L
     private var lastStatsReceivedAtMs = 0L
     @Volatile private var lastUplinkMb = 0.0
     @Volatile private var lastDownlinkMb = 0.0
@@ -177,6 +179,16 @@ object TunnelManager {
     private const val PIPELINE_RAW_STEP_TIMEOUT_MS = 25_000L
     /** Вход в несколько звонков через аккаунт VK может занять дольше. */
     private const val PIPELINE_VK_STEP_TIMEOUT_MS = 30_000L
+    /** TURN Dial (до 10 с) и Allocate с повтором по TCP. */
+    private const val PIPELINE_TURN_STEP_TIMEOUT_MS = 25_000L
+    /**
+     * Выдача TURN сервером (привязка): ядро само ограничивает её окном старта
+     * групп и завершается с понятной ошибкой; схема лишь страхует сверху.
+     * Через MDTT: подъём туннеля до 20 с, обмен по DNS до 45 с и повтор после
+     * перезапуска зависшего MDTT.
+     */
+    private const val PIPELINE_BINDING_STEP_TIMEOUT_MS = 60_000L
+    private const val PIPELINE_MDTT_STEP_TIMEOUT_MS = 120_000L
     /** Инкремент → MainActivity / SettingsTab открывают диалог ⚙️ настроек. */
     val openAppSettingsRequest = MutableStateFlow(0L)
 
@@ -445,6 +457,11 @@ object TunnelManager {
                 val providerLabel = if (teamsMode) "VK Teams" else provider.uppercase()
                 activeProviderLabel = providerLabel
                 connectionPipeline.update { it.copy(credsLabel = if (binding?.hasDnsTunnel == true) "MDTT" else providerLabel) }
+                pipelineCredsTimeoutMs = when {
+                    binding == null -> 0L
+                    binding.hasDnsTunnel -> PIPELINE_MDTT_STEP_TIMEOUT_MS
+                    else -> PIPELINE_BINDING_STEP_TIMEOUT_MS
+                }
                 teamsActive = teamsMode
                 val requestedWorkers = SettingsStore(appContext).transportWorkers(params.profileId, provider).first() ?: params.workersPerHash
                 val totalWorkers = binding?.workerCount(requestedWorkers)
@@ -701,7 +718,10 @@ object TunnelManager {
                         return@launch
                     }
                 } else {
-                    advanceConnectionPipeline(ConnectionStep.DNS, ConnectionStep.WRAP)
+                    // Креды получает само ядро (привязка или свой DNS): шаг кредов идёт до
+                    // «Креды OK», а не уходит в WRAP/TURN с лимитом 10 с, пока
+                    // поднимается MDTT и идёт обмен с сервером.
+                    advanceConnectionPipeline(ConnectionStep.DNS, ConnectionStep.VK)
                 }
 
                 if (!isActive) {
@@ -1225,7 +1245,15 @@ object TunnelManager {
                             updateLog("creds_lifetime", lineTrim, 2, false)
                         lineTrim.contains("Креды OK") || lineTrim.contains("Первые креды") -> {
                             updateLog("creds_ok", "[$providerLabel] Учётные данные проверены ✓", 2, false)
-                            advanceConnectionPipeline(ConnectionStep.VK, ConnectionStep.WRAP)
+                            // WRAP уже пройден ([WRAP] пишется при старте ядра):
+                            // дальше TURN, а не возврат на WRAP с новым таймером.
+                            // «Креды OK» пишет каждая группа: поздняя строка не
+                            // возвращает схему назад, если другая группа ушла дальше.
+                            val pipeline = connectionPipeline.value
+                            if ((pipeline.current?.order ?: 0) <= ConnectionStep.WRAP.order) {
+                                val wrapDone = ConnectionStep.WRAP in pipeline.completed
+                                advanceConnectionPipeline(ConnectionStep.VK, if (wrapDone) ConnectionStep.TURN else ConnectionStep.WRAP)
+                            }
                         }
                         lineTrim.contains("Решаю VK Smart Captcha") -> {
                             updateLog("captcha_start", "[КАПЧА] Решение капчи...", 5, false)
@@ -1724,7 +1752,9 @@ object TunnelManager {
                     startJob?.join()
                     if (currentParams !== params || process == null) return@withLock
                     if (params.isRawTunMode) {
-                        awaitRawTunReady()
+                        // Через MDTT выдача TURN сама занимает до ~65 с (подъём
+                        // туннеля и обмен по DNS): 60 с обрывали бы её каждый раз.
+                        awaitRawTunReady(maxOf(60_000L, pipelineCredsTimeoutMs))
                     }
                     softRetryAttempts = 0
                 } catch (e: CancellationException) {
@@ -2250,7 +2280,8 @@ object TunnelManager {
         !teamsActive && currentParams?.vkAuthMode?.equals("anonymous", ignoreCase = true) == false
 
     private fun pipelineTimeoutFor(step: ConnectionStep): Long = when (step) {
-        ConnectionStep.VK -> PIPELINE_VK_STEP_TIMEOUT_MS
+        ConnectionStep.VK -> pipelineCredsTimeoutMs.takeIf { it > 0 } ?: PIPELINE_VK_STEP_TIMEOUT_MS
+        ConnectionStep.TURN -> PIPELINE_TURN_STEP_TIMEOUT_MS
         // Ядро само ждёт рукопожатие до 20 с и потом пишет понятную причину.
         ConnectionStep.RAW, ConnectionStep.DTLS -> PIPELINE_RAW_STEP_TIMEOUT_MS
         else -> PIPELINE_STEP_TIMEOUT_MS
@@ -2261,7 +2292,8 @@ object TunnelManager {
         if (step == null || step == ConnectionStep.DONE) return
         // Много потоков поднимаются постепенно; капча / вход по аккаунту VK ждут пользователя.
         if (step == ConnectionStep.WORKERS || step == ConnectionStep.CAPTCHA) return
-        if (step == ConnectionStep.VK && isAccountVkAuthActive()) return
+        // Вход по аккаунту ждёт пользователя; выдача по привязке — нет.
+        if (step == ConnectionStep.VK && pipelineCredsTimeoutMs == 0L && isAccountVkAuthActive()) return
 
         val timeoutMs = pipelineTimeoutFor(step)
         pipelineStepTimeoutJob = scope.launch {
