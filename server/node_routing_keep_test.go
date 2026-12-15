@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 func TestKeptAnswersSurviveClientChurn(t *testing.T) {
@@ -104,5 +106,54 @@ func TestFirstAppliedTableAcceptsDNSQuery(t *testing.T) {
 	}
 	if r.answers == nil {
 		t.Fatal("answers map is nil")
+	}
+}
+
+func routingTestDNSReply(t *testing.T, client, resolver netip.Addr, port, id uint16, host string) []byte {
+	t.Helper()
+	name := dnsmessage.MustNewName(host + ".")
+	msg := dnsmessage.Message{
+		Header:    dnsmessage.Header{ID: id, Response: true},
+		Questions: []dnsmessage.Question{{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}},
+		Answers: []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+			Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 113, 9}},
+		}},
+	}
+	payload, err := msg.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet := make([]byte, 28+len(payload))
+	packet[0] = 0x45
+	packet[9] = 17
+	r, c := resolver.As4(), client.As4()
+	copy(packet[12:16], r[:])
+	copy(packet[16:20], c[:])
+	udp := packet[20:]
+	udp[1] = 53
+	udp[2], udp[3] = byte(port>>8), byte(port)
+	udp[4], udp[5] = byte(len(udp)>>8), byte(len(udp))
+	copy(udp[8:], payload)
+	return packet
+}
+
+// A reply for a rule's domain whose addresses cannot reach nft in time is not
+// delivered (the client would connect past the rule); other replies are.
+func TestDNSReplyHeldWhenRuleRouteCannotBeRecorded(t *testing.T) {
+	var r nodeRoutingRuntime
+	client, resolver := netip.MustParseAddr("10.77.0.2"), netip.MustParseAddr("1.1.1.1")
+	profile := nodeRoutingProfile{ID: "p1", Rules: []nodeRoute{{Domains: []string{"example.com"}}}}
+	r.commitApplied("table", nil, map[netip.Addr]nodeRoutingProfile{client: profile}, nil)
+
+	r.observeDNS(routingTestDNSQuery(client, resolver, 40000, 7), false)
+	r.observeDNS(routingTestDNSQuery(client, resolver, 40001, 8), false)
+	r.nftMu.Lock() // a table rebuild holds nft past the DNS deadline
+	defer r.nftMu.Unlock()
+	if r.observeDNS(routingTestDNSReply(t, client, resolver, 40001, 8, "other.org"), true) != true {
+		t.Fatal("reply outside the rules was held")
+	}
+	if r.observeDNS(routingTestDNSReply(t, client, resolver, 40000, 7, "example.com"), true) != false {
+		t.Fatal("reply for a rule's domain delivered without its route")
 	}
 }

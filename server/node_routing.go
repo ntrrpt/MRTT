@@ -433,7 +433,13 @@ func matchesRoutingDomain(pattern, host string) bool {
 	return host == suffix || wildcard && strings.HasSuffix(host, "."+suffix)
 }
 
-func (r *nodeRoutingRuntime) observeDNS(packet []byte, reply bool) {
+// observeDNS learns domain-rule addresses from DNS. For a reply it reports
+// whether to deliver it: a reply for a domain of the client's rules whose
+// addresses could not be put into the set (nft busy past the deadline or
+// failed) is dropped, so the client cannot connect past the rule's route; its
+// resolver retries the query. Everything else is delivered.
+func (r *nodeRoutingRuntime) observeDNS(packet []byte, reply bool) (deliver bool) {
+	deliver = true
 	if !r.watching.Load() || len(packet) < 20 {
 		return
 	}
@@ -481,6 +487,12 @@ func (r *nodeRoutingRuntime) observeDNS(packet []byte, reply bool) {
 		return
 	}
 	host := strings.ToLower(strings.TrimSuffix(message.Questions[0].Name.String(), "."))
+	r.mu.Lock()
+	matched := r.ruleMatchesLocked(key.client, host)
+	r.mu.Unlock()
+	if !matched {
+		return
+	}
 	// The reply reaches the client only after its addresses are in the set (the
 	// caller waits for this call), so the first packets already take the rule's
 	// route. The batch is built and written under nftMu, so a table rebuild
@@ -488,7 +500,7 @@ func (r *nodeRoutingRuntime) observeDNS(packet []byte, reply bool) {
 	// deadline, since the raw downlink reader waits for both.
 	deadline := now.Add(nftDNSTimeout)
 	if !lockUntil(&r.nftMu, deadline) {
-		return
+		return false
 	}
 	defer r.nftMu.Unlock()
 	r.mu.Lock()
@@ -503,13 +515,29 @@ func (r *nodeRoutingRuntime) observeDNS(packet []byte, reply bool) {
 	err := nftNodeRoutingContext(ctx, batch)
 	cancel()
 	if err != nil {
-		return
+		return false
 	}
 	r.mu.Lock()
 	locked = true
 	for key, until := range added {
 		r.answers[key] = until
 	}
+	return true
+}
+
+// ruleMatchesLocked reports whether host falls under a domain rule of the
+// client's profile. Call with r.mu held.
+func (r *nodeRoutingRuntime) ruleMatchesLocked(client netip.Addr, host string) bool {
+	profile, known := r.profiles[client]
+	if !known {
+		return false
+	}
+	for _, rule := range profile.Rules {
+		if slices.ContainsFunc(rule.Domains, func(pattern string) bool { return matchesRoutingDomain(pattern, host) }) {
+			return true
+		}
+	}
+	return false
 }
 
 // dnsBatchLocked returns the nft elements for a reply's A records in the set of
