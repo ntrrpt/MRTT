@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -205,6 +206,9 @@ type accountBindingProvider struct {
 
 type vkSessionCalls struct {
 	calls [vkCallSlots]vkCallState
+	// slots guards each call while its lease is fetched; the account file lock
+	// is not held for that network exchange.
+	slots [vkCallSlots]sync.Mutex
 	used  time.Time
 }
 
@@ -240,7 +244,8 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 	if err != nil {
 		return lease, err
 	}
-	defer lock.Close()
+	unlock := sync.OnceFunc(func() { lock.Close() })
+	defer unlock()
 	account, err := p.store.load(grant.Account)
 	if err != nil {
 		return lease, err
@@ -253,6 +258,12 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 		if calls == nil {
 			return lease, errors.New("VK: too many concurrent call sessions")
 		}
+		// This branch keeps its call in memory and writes nothing to disk, so the
+		// account lock is released before the provider exchange (up to 25 s):
+		// otherwise every other client of the account waited behind it.
+		unlock()
+		calls.slots[grant.callSlot].Lock()
+		defer calls.slots[grant.callSlot].Unlock()
 		call := &calls.calls[grant.callSlot]
 		lease, err := p.vkLeaseForCall(ctx, grant, account, call)
 		if errors.Is(err, errCallsGone) && call.ID != "" && time.Since(time.Unix(call.LastRepair, 0)) >= 5*time.Minute {
@@ -261,14 +272,19 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 		}
 		return lease, err
 	}
+	// persisted is the record as it is on disk. A rotated MAX token is saved
+	// into it, so a rotation during the call repair below does not also write
+	// the cleared conversation before the provider confirms a new call.
+	persisted := account
+	persisted.VKCalls = slices.Clone(account.VKCalls)
 	var fetch func(maxAccount) (bindingLease, error)
 	if grant.Provider == "vk" {
 		fetch = func(a maxAccount) (bindingLease, error) { return p.vkLease(ctx, grant, a) }
 	} else {
 		fetch = func(a maxAccount) (bindingLease, error) {
 			token, err := p.auth.callToken(ctx, a, func(rotated string) error {
-				account.Token = rotated
-				return p.store.save(grant.Account, account)
+				account.Token, persisted.Token = rotated, rotated
+				return p.store.save(grant.Account, persisted)
 			})
 			if err != nil {
 				return lease, fmt.Errorf("%w: %w", errMAXAuthorize, err)
@@ -289,6 +305,8 @@ func (p *accountBindingProvider) lease(ctx context.Context, grant bindingGrant) 
 	if err := p.store.save(grant.Account, account); err != nil {
 		return lease, err
 	}
+	persisted = account
+	persisted.VKCalls = slices.Clone(account.VKCalls)
 	call.ID = ""
 	account.setCallState(grant.callSlot, call)
 	return fetch(account)

@@ -247,6 +247,10 @@ func installLocalProxyRules(sources []string) error {
 		{"iptables", "-t", "mangle", "-N", localProxyCascadeChain},
 		{"iptables", "-t", "mangle", "-N", localProxyChain},
 		{"iptables", "-t", "mangle", "-A", localProxyChain, "-j", localProxyCascadeChain},
+		// node_routing (nft, priority -160) already chose a cascade exit or the
+		// entry node for this packet: TPROXY here would take it into the local
+		// SOCKS5 and drop the client's per-domain route.
+		{"iptables", "-t", "mangle", "-A", localProxyChain, "-m", "mark", "!", "--mark", "0x0/0xffff0000", "-j", "RETURN"},
 	}
 	for _, cidr := range localProxyBypass {
 		commands = append(commands, []string{"iptables", "-t", "mangle", "-A", localProxyChain, "-d", cidr, "-j", "RETURN"})

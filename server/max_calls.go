@@ -32,7 +32,11 @@ func (p *accountBindingProvider) callLease(ctx context.Context, grant bindingGra
 		if login, err = p.postCalls(ctx, "auth.anonymLogin", url.Values{"session_data": {string(sessionData)}}); err == nil {
 			break
 		}
-		time.Sleep(time.Duration(250*(attempt+1)) * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return lease, fmt.Errorf("%w: %w", errMAXAuthorize, ctx.Err())
+		case <-time.After(time.Duration(250*(attempt+1)) * time.Millisecond):
+		}
 	}
 	if err != nil {
 		return lease, fmt.Errorf("%w: %w", errMAXAuthorize, err)
