@@ -4,9 +4,11 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -286,6 +288,36 @@ func handleAdminCreatePassword(w http.ResponseWriter, r *http.Request) {
 // Form: password (required), label/vk_hash/max_devices/days — любые из них,
 // только присланные поля меняются, остальные остаются как были. days, если
 // передан, пересчитывает expires_at от текущего момента (как /new в боте).
+var passwordUpdateMu sync.Mutex
+
+var errPasswordGone = errors.New("password not found")
+
+// applyPasswordForm returns entry with the form's fields applied, or a
+// non-zero HTTP status and message for an invalid field.
+func applyPasswordForm(updated PasswordEntry, form url.Values) (PasswordEntry, int, string) {
+	if form.Has("label") {
+		updated.Label = form.Get("label")
+	}
+	if form.Has("vk_hash") {
+		updated.VkHash = form.Get("vk_hash")
+	}
+	if form.Has("max_devices") {
+		parsed, err := strconv.Atoi(form.Get("max_devices"))
+		if err != nil || (parsed != -1 && parsed < 1) {
+			return updated, http.StatusBadRequest, "max_devices must be positive or -1 for unlimited"
+		}
+		updated.MaxDevices = parsed
+	}
+	if form.Has("days") {
+		parsed, err := strconv.Atoi(form.Get("days"))
+		if err != nil || parsed < 0 || parsed > 365 {
+			return updated, http.StatusBadRequest, "days must be between 0 and 365"
+		}
+		updated.ExpiresAt = expiryAfterDays(parsed)
+	}
+	return updated, 0, ""
+}
+
 func handleAdminUpdatePassword(w http.ResponseWriter, r *http.Request) {
 	setAdminCORSHeaders(w, "POST")
 	if r.Method == http.MethodOptions {
@@ -312,6 +344,11 @@ func handleAdminUpdatePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Admin updates run one at a time: the grant registry and the database are
+	// two files, and their order must match between concurrent updates.
+	passwordUpdateMu.Lock()
+	defer passwordUpdateMu.Unlock()
+
 	dbMutex.Lock()
 	entry, exists := db.Passwords[pass]
 	if !exists || entry == nil {
@@ -319,50 +356,62 @@ func handleAdminUpdatePassword(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusNotFound, "password not found")
 		return
 	}
+	previousExpiry := entry.ExpiresAt
+	updated, status, message := applyPasswordForm(*entry, r.Form)
+	dbMutex.Unlock()
+	if status != 0 {
+		writeAdminError(w, status, message)
+		return
+	}
 
-	updated := *entry
-	if r.Form.Has("label") {
-		updated.Label = r.FormValue("label")
-	}
-	if r.Form.Has("vk_hash") {
-		updated.VkHash = r.FormValue("vk_hash")
-	}
-	if r.Form.Has("max_devices") {
-		parsed, err := strconv.Atoi(r.FormValue("max_devices"))
-		if err != nil || (parsed != -1 && parsed < 1) {
-			dbMutex.Unlock()
-			writeAdminError(w, http.StatusBadRequest, "max_devices must be positive or -1 for unlimited")
-			return
-		}
-		updated.MaxDevices = parsed
-	}
-	if r.Form.Has("days") {
-		parsed, err := strconv.Atoi(r.FormValue("days"))
-		if err != nil || parsed < 0 || parsed > 365 {
-			dbMutex.Unlock()
-			writeAdminError(w, http.StatusBadRequest, "days must be between 0 and 365")
-			return
-		}
-		updated.ExpiresAt = expiryAfterDays(parsed)
-		// Grants first, under dbMutex: concurrent updates of one config apply
-		// in the same order to both, and a busy registry fails the request
-		// instead of confirming a term the binding does not have. A grant
-		// longer than its config is harmless: passwordActive checks the config.
+	syncGrants := r.Form.Has("days")
+	expiresAt := updated.ExpiresAt
+	if syncGrants {
+		// Grants first, outside dbMutex: waiting for the registry lock must not
+		// hold up TURN checks and routing of every other client. A busy registry
+		// fails the request instead of confirming a term the binding lacks.
 		if err := syncBindingExpiry(turnBindingsPath, wrapKeyID(pass), updated.ExpiresAt, time.Now()); err != nil {
-			dbMutex.Unlock()
 			log.Printf("[TURN] Срок привязки конфига не обновлён: %v", err)
 			writeAdminError(w, http.StatusServiceUnavailable, "binding registry is busy, try again")
 			return
 		}
 	}
 
-	if err := persistPasswordChangeLocked(pass, &updated, nil); err != nil {
-		dbMutex.Unlock()
-		writeAdminError(w, http.StatusInternalServerError, "failed to save access database")
+	dbMutex.Lock()
+	entry, exists = db.Passwords[pass]
+	var err error
+	if !exists || entry == nil {
+		err = errPasswordGone
+	} else {
+		// Re-apply to the current record: another writer (bot, subscriptions)
+		// may have changed it while the registry was updated.
+		updated, _, _ = applyPasswordForm(*entry, r.Form)
+		updated.ExpiresAt = expiresAt // the exact term the grants received
+		if !syncGrants {
+			updated.ExpiresAt = entry.ExpiresAt
+		}
+		err = persistPasswordChangeLocked(pass, &updated, nil)
+	}
+	var view adminPasswordView
+	if err == nil {
+		view = toAdminPasswordView(pass, &updated)
+	}
+	dbMutex.Unlock()
+	if err != nil {
+		if syncGrants {
+			// The database keeps the old term: give it back to the grants, or a
+			// shortened grant would cut TURN off while the config shows active.
+			if rollbackErr := syncBindingExpiry(turnBindingsPath, wrapKeyID(pass), previousExpiry, time.Now()); rollbackErr != nil {
+				log.Printf("[TURN] Срок привязки не возвращён после ошибки записи базы: %v", rollbackErr)
+			}
+		}
+		if errors.Is(err, errPasswordGone) {
+			writeAdminError(w, http.StatusNotFound, "password not found")
+		} else {
+			writeAdminError(w, http.StatusInternalServerError, "failed to save access database")
+		}
 		return
 	}
-	view := toAdminPasswordView(pass, &updated)
-	dbMutex.Unlock()
 
 	writeAdminJSON(w, http.StatusOK, view)
 }

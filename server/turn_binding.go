@@ -29,6 +29,12 @@ type bindingGrant struct {
 	callSession string
 }
 
+// sameBinding — the grant names the same binding, whatever its term.
+func (g bindingGrant) sameBinding(other bindingGrant) bool {
+	g.ExpiresAt, other.ExpiresAt = 0, 0
+	return g == other
+}
+
 type bindingRegistry struct {
 	Sockets map[string]string       `json:"sockets"`
 	Grants  map[string]bindingGrant `json:"grants"`
@@ -257,8 +263,17 @@ func turnBindingHandler(path string, accountProvider *accountBindingProvider) ht
 			return
 		}
 		current, err := readBindingRegistry(path)
-		if err != nil || current.Grants[hex.EncodeToString(digest[:])] != grant ||
-			current.Sockets[grant.Provider] != socket || time.Now().Unix() >= grant.ExpiresAt || !grant.passwordActive() {
+		fresh := current.Grants[hex.EncodeToString(digest[:])]
+		// The same binding with a new term (the admin extended or shortened the
+		// config meanwhile) keeps its lease under the current term; a replaced
+		// account, peer or config, a revoked grant or a moved socket does not.
+		if err != nil || !fresh.sameBinding(grant) ||
+			current.Sockets[grant.Provider] != socket || time.Now().Unix() >= fresh.ExpiresAt || !fresh.passwordActive() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		lease.ExpiresAt = min(lease.ExpiresAt, fresh.ExpiresAt)
+		if !validBindingLease(lease, fresh) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
