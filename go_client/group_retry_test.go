@@ -115,20 +115,21 @@ func TestQuotaCredsRefreshDue(t *testing.T) {
 func TestGroupCredsGiveUpOnlyWhenAllGroupsExhausted(t *testing.T) {
 	late := credsStartWindow
 	cases := []struct {
-		exhausted, total int32
-		since            time.Duration
-		want             bool
+		exhausted, total, inFlight int32
+		since                      time.Duration
+		want                       bool
 	}{
-		{1, 2, late, false},             // вторая группа ещё ждёт ответ провайдера
-		{2, 2, late, true},              // все исчерпали попытки, срок старта вышел
-		{2, 2, 10 * time.Second, false}, // у первой ещё может идти удачная попытка
-		{1, 1, late, true},
-		{1, 0, late, true}, // счётчик не задан: прежнее поведение одной группы
-		{0, 3, late, false},
+		{1, 2, 0, late, false},             // вторая группа ещё ждёт ответ провайдера
+		{2, 2, 0, late, true},              // все исчерпали попытки, срок старта вышел
+		{2, 2, 0, 10 * time.Second, false}, // у первой ещё может идти удачная попытка
+		{2, 2, 1, late, false},             // соседняя группа прямо сейчас ждёт ответа
+		{1, 1, 0, late, true},
+		{1, 0, 0, late, true}, // счётчик не задан: прежнее поведение одной группы
+		{0, 3, 0, late, false},
 	}
 	for _, c := range cases {
-		if got := groupCredsGiveUp(c.exhausted, c.total, c.since); got != c.want {
-			t.Fatalf("groupCredsGiveUp(%d, %d, %v) = %v, want %v", c.exhausted, c.total, c.since, got, c.want)
+		if got := groupCredsGiveUp(c.exhausted, c.total, c.inFlight, c.since); got != c.want {
+			t.Fatalf("groupCredsGiveUp(%d, %d, %d, %v) = %v, want %v", c.exhausted, c.total, c.inFlight, c.since, got, c.want)
 		}
 	}
 }

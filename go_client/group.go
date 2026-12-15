@@ -91,10 +91,24 @@ var credsStartedAt atomic.Int64
 // пока у другой ещё шла (и удавалась) следующая попытка.
 const credsStartWindow = 45 * time.Second
 
+// credsInFlight — сколько групп прямо сейчас ждут ответа на запрос кредов.
+var credsInFlight atomic.Int32
+
+// credsGaveUp — общее решение сдаться: принимает его одна группа, остальные
+// следуют ему, а не запускают после этого ещё один запрос. Иначе поздний
+// успех одной группы оставлял клиента с одной группой из нескольких.
+var credsGaveUp atomic.Bool
+
 // groupCredsGiveUp — сдаться ли группе: все группы исчерпали стартовые
-// попытки и общий срок старта вышел.
-func groupCredsGiveUp(exhausted, total int32, sinceStart time.Duration) bool {
-	return exhausted >= max(total, 1) && sinceStart >= credsStartWindow
+// попытки, ни одна не ждёт ответа провайдера и общий срок старта вышел.
+func groupCredsGiveUp(exhausted, total, inFlight int32, sinceStart time.Duration) bool {
+	return exhausted >= max(total, 1) && inFlight == 0 && sinceStart >= credsStartWindow
+}
+
+// credsWindowRestart — после паузы (Doze) срок старта отсчитывается заново:
+// время сна телефона не попытки.
+func credsWindowRestart() {
+	credsStartedAt.Store(time.Now().UnixMilli())
 }
 
 // groupCredsRetryDelay — 2 → 4 → 8 → 16 → 30 с плюс разброс.
@@ -208,11 +222,16 @@ func WorkerGroup(
 	}
 
 	// Doze-mode пауза
+	paused := false
 	for atomic.LoadInt32(pauseFlag) != 0 {
 		if ctx.Err() != nil {
 			return
 		}
+		paused = true
 		time.Sleep(1 * time.Second)
+	}
+	if paused {
+		credsWindowRestart()
 	}
 
 	hash := tp.Hashes[hashIndex%len(tp.Hashes)]
@@ -227,15 +246,30 @@ func WorkerGroup(
 	log.Printf("[ГРУППА #%d] Запрос кредов (хеш: %s...)", groupID, shortHash)
 
 	credStreamID := groupID * 100
+	exhausted := false
 	getGroupCreds := func() (string, string, []string, error) {
+		credsInFlight.Add(1)
+		defer credsInFlight.Add(-1)
+		var (
+			user, pass string
+			urls       []string
+			err        error
+		)
 		if activeTurnBinding != nil {
-			return activeTurnBinding.requestCallCredentials(ctx, false, groupID-1)
+			user, pass, urls, err = activeTurnBinding.requestCallCredentials(ctx, false, groupID-1)
+		} else {
+			user, pass, urls, err = GetCreds(ctx, hash, credStreamID)
 		}
-		return GetCreds(ctx, hash, credStreamID)
+		if err == nil && exhausted {
+			// Успех после исчерпания: группа снова в строю, до снятия
+			// отметки «в полёте», чтобы соседи не сдались по старому счёту.
+			exhausted = false
+			credsGroupsExhausted.Add(-1)
+		}
+		return user, pass, urls, err
 	}
 	user, pass, turnURLs, err := getGroupCreds()
 	busyAttempt, failures := 0, 0
-	exhausted := false
 	for err != nil {
 		if ctx.Err() != nil {
 			return
@@ -259,8 +293,9 @@ func WorkerGroup(
 					exhausted = true
 					credsGroupsExhausted.Add(1)
 				}
-				if groupCredsGiveUp(credsGroupsExhausted.Load(), credsGroupsTotal.Load(),
-					time.Since(time.UnixMilli(credsStartedAt.Load()))) {
+				if credsGaveUp.Load() || groupCredsGiveUp(credsGroupsExhausted.Load(), credsGroupsTotal.Load(),
+					credsInFlight.Load(), time.Since(time.UnixMilli(credsStartedAt.Load()))) {
+					credsGaveUp.Store(true)
 					return
 				}
 			}
@@ -272,8 +307,16 @@ func WorkerGroup(
 			return
 		case <-time.After(delay):
 		}
+		paused := false
 		for atomic.LoadInt32(pauseFlag) != 0 && ctx.Err() == nil {
+			paused = true
 			time.Sleep(time.Second)
+		}
+		if paused {
+			credsWindowRestart()
+		}
+		if credsGaveUp.Load() {
+			return
 		}
 		user, pass, turnURLs, err = getGroupCreds()
 	}
