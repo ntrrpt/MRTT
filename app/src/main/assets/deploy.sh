@@ -1094,6 +1094,18 @@ do_uninstall() {
         systemctl disable --now "$(basename "$unit")" 2>/dev/null || true
         rm -f "$unit"
     done
+    # Остановка каскада (route down) снимает только маршрут через mrttexit0:
+    # страховочные ip rule 10560 и blackhole в таблице 56010 остаются и после
+    # переустановки отправляют Raw-трафик нового mrttraw0 в никуда. Снимаем их
+    # штатным remove, а если скрипта уже нет — только свои правила по точному
+    # совпадению интерфейса, приоритета и таблицы.
+    for ingress in mrttraw0 wdttraw0 wdtt0; do
+        if [ -x /etc/mrtt-cascade/route ]; then
+            /etc/mrtt-cascade/route remove "$ingress" mrttexit0 56010 10560 2>/dev/null || true
+        fi
+        ip -4 rule del pref 10560 iif "$ingress" table 56010 2>/dev/null || true
+    done
+    ip -4 route del blackhole default metric 32767 table 56010 2>/dev/null || true
     rm -rf /etc/mrtt-exit /etc/mrtt-cascade
     # Drop-in каскада (ExecStartPre=/etc/mrtt-cascade/route ...) иначе ломает следующую установку.
     rm -f /etc/systemd/system/mrtt.service.d/90-mrtt-cascade.conf

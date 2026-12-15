@@ -49,12 +49,21 @@ internal fun ServerCascadeDialog(entry: ManagedServer, servers: List<ManagedServ
                     fun quoted(value: String) = "'" + value.replace("'", "'\"'\"'") + "'"
                     ManagedServerSSH.connect(context, entry).use { ssh ->
                         val command = "bash -c ${quoted(script)} mrtt-cascade"
-                        if (action != "install") return@use ssh.runRoot("$command $action")
+                        // Доступ, с которым каскад сейчас ходит на выход: после замены
+                        // или выключения его надо отозвать, иначе на выходном VPS
+                        // копятся годовые доступы от каждой установки.
+                        if (action != "install" && action != "remove") return@use ssh.runRoot("$command $action")
+                        val previous = readCascadeAccess(ssh)
+                        if (action == "remove") {
+                            val result = ssh.runRoot("$command remove")
+                            revokeCascadeAccess(previous, servers)
+                            return@use result
+                        }
                         val target = requireNotNull(selected)
-                        val host = PeerAddress.host(target.ip)
+                        val peer = requireNotNull(cascadePeer(target)) { "Некорректный адрес выходного VPS" }
+                        require(!PeerAddress.host(target.ip).removeSurrounding("[", "]")
+                            .equals(PeerAddress.host(entry.ip).removeSurrounding("[", "]"), ignoreCase = true))
                         val port = if (target.manualPortsEnabled) target.dtlsPort else 56000
-                        require(host.matches(Regex("[A-Za-z0-9.-]{1,253}")) && port in 1..65535)
-                        require(!host.equals(PeerAddress.host(entry.ip), ignoreCase = true))
                         ManagedServerSSH.connect(context, target).use {
                             it.runRoot("systemctl is-active --quiet mrtt && ip link show mrttraw0 >/dev/null && " +
                                 // В Docker порт держит процесс контейнера mrtt-server, а не клиент docker из службы.
@@ -62,7 +71,6 @@ internal fun ServerCascadeDialog(entry: ManagedServer, servers: List<ManagedServ
                                 "ss -H -lunp 'sport = :$port' | grep -Fq \"pid=\$pid,\" && " +
                                 "test ! -f /etc/systemd/system/mrtt-cascade.service")
                         }
-                        val peer = "$host:$port"
                         val architecture = when (ssh.runRoot("uname -m")) {
                             "x86_64" -> "amd64"
                             "aarch64", "arm64" -> "arm64"
@@ -93,7 +101,26 @@ internal fun ServerCascadeDialog(entry: ManagedServer, servers: List<ManagedServ
                             } finally {
                                 secret.fill(0)
                             }
-                            ssh.runRoot("$command install '$stage' '$peer' '$device'")
+                            try {
+                                ssh.runRoot("$command install '$stage' '$peer' '$device'", errorMessage = { output ->
+                                    if (output.lines().any { it.trim() == "blocked" })
+                                        "Выбранный выход не заработал за 25 с. Прежний каскад восстановлен."
+                                    else null
+                                })
+                            } catch (e: Exception) {
+                                // Отказ или обрыв SSH: отзываем новый доступ, только если
+                                // входной VPS точно им не пользуется.
+                                val current = runCatching { readCascadeAccess(ssh) }.getOrNull()
+                                if (current != null && current.password != password) {
+                                    withContext(kotlinx.coroutines.NonCancellable) {
+                                        runCatching { AdminApiClient.deletePassword(target.ip, target.apiPort, target.adminApiToken, password) }
+                                    }
+                                }
+                                throw e
+                            }
+                            if (previous.password.isNotEmpty() && previous.password != password) {
+                                revokeCascadeAccess(previous, servers)
+                            }
                             ssh.runRoot("$command status")
                         } finally {
                             runCatching { ssh.runRoot("rm -f -- '$stage/client' '$stage/route' '$stage/password'; rmdir -- '$stage'") }
@@ -111,6 +138,9 @@ internal fun ServerCascadeDialog(entry: ManagedServer, servers: List<ManagedServ
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: IllegalStateException) {
+                message = e.message?.takeIf { it.startsWith("Выбранный выход") }
+                    ?: "Не удалось настроить каскад. Проверьте SSH и установку MRTT на обоих VPS."
             } catch (_: Exception) {
                 message = "Не удалось настроить каскад. Проверьте SSH и установку MRTT на обоих VPS."
             } finally {
@@ -156,6 +186,39 @@ internal fun ServerCascadeDialog(entry: ManagedServer, servers: List<ManagedServ
         },
         dismissButton = { TextButton(enabled = !busy, onClick = { if (confirmRemove) confirmRemove = false else onClose() }) { Text("Отмена") } },
     )
+}
+
+/** Доступ глобального каскада на выходном VPS, как он записан на входном. */
+private data class CascadeAccess(val password: String, val peer: String)
+
+private fun readCascadeAccess(ssh: ManagedServerSSH): CascadeAccess {
+    val password = ssh.runRoot("if [ -r /etc/mrtt-cascade/password ]; then cat /etc/mrtt-cascade/password; fi").trim()
+    val peer = ssh.runRoot("if [ -r /etc/mrtt-cascade/peer ]; then cat /etc/mrtt-cascade/peer; fi").trim()
+    return CascadeAccess(password, peer)
+}
+
+/** host:port выхода для cascade-deploy.sh; IPv6 — в квадратных скобках. */
+internal fun cascadePeer(target: ManagedServer): String? {
+    val host = PeerAddress.host(target.ip).removeSurrounding("[", "]")
+    val port = if (target.manualPortsEnabled) target.dtlsPort else 56000
+    if (port !in 1..65535) return null
+    return when {
+        host.matches(Regex("[A-Za-z0-9.-]{1,253}")) -> "$host:$port"
+        ':' in host && host.matches(Regex("[0-9A-Fa-f:.]{2,45}")) -> "[$host]:$port"
+        else -> null
+    }
+}
+
+/** Отзывает прежний доступ на том VPS из списка, куда указывал каскад; ошибки не мешают операции. */
+private suspend fun revokeCascadeAccess(access: CascadeAccess, servers: List<ManagedServer>) {
+    if (access.password.isEmpty() || access.peer.isEmpty()) return
+    val exit = servers.firstOrNull { it.adminApiToken.isNotBlank() && cascadePeer(it).equals(access.peer, ignoreCase = true) } ?: return
+    withContext(kotlinx.coroutines.NonCancellable) {
+        runCatching {
+            AdminApiClient.configureServer(exit.ip, exit.apiPort, exit.adminCertPin)
+            AdminApiClient.deletePassword(exit.ip, exit.apiPort, exit.adminApiToken, access.password)
+        }
+    }
 }
 
 internal fun ExitState.cascadeRows() = exits.filter { it.isManagedCascade || it.id == defaultExit }
