@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -535,6 +536,19 @@ func configureRawNetwork(iface, cidr string) error {
 	rawServerCIDR = prefix.String()
 	rawSubnet = prefix.Masked()
 	return nil
+}
+
+// lockServerFileWait retries a busy lock: the other holder (binding CLI,
+// another admin request) keeps it only for a short file update.
+func lockServerFileWait(path string, wait time.Duration) (*os.File, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		file, err := lockServerFile(path)
+		if !errors.Is(err, unix.EWOULDBLOCK) || time.Now().After(deadline) {
+			return file, err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func lockServerFile(path string) (*os.File, error) {

@@ -116,7 +116,7 @@ func syncBindingExpiry(path, passwordID string, expiresAt int64, now time.Time) 
 	if path == "" || passwordID == "" {
 		return nil
 	}
-	lock, err := lockServerFile(path + ".lock")
+	lock, err := lockServerFileWait(path+".lock", 3*time.Second)
 	if err != nil {
 		return err
 	}

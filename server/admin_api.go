@@ -344,6 +344,16 @@ func handleAdminUpdatePassword(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		updated.ExpiresAt = expiryAfterDays(parsed)
+		// Grants first, under dbMutex: concurrent updates of one config apply
+		// in the same order to both, and a busy registry fails the request
+		// instead of confirming a term the binding does not have. A grant
+		// longer than its config is harmless: passwordActive checks the config.
+		if err := syncBindingExpiry(turnBindingsPath, wrapKeyID(pass), updated.ExpiresAt, time.Now()); err != nil {
+			dbMutex.Unlock()
+			log.Printf("[TURN] Срок привязки конфига не обновлён: %v", err)
+			writeAdminError(w, http.StatusServiceUnavailable, "binding registry is busy, try again")
+			return
+		}
 	}
 
 	if err := persistPasswordChangeLocked(pass, &updated, nil); err != nil {
@@ -353,11 +363,6 @@ func handleAdminUpdatePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	view := toAdminPasswordView(pass, &updated)
 	dbMutex.Unlock()
-	if r.Form.Has("days") {
-		if err := syncBindingExpiry(turnBindingsPath, wrapKeyID(pass), updated.ExpiresAt, time.Now()); err != nil {
-			log.Printf("[TURN] Срок привязки конфига не обновлён: %v", err)
-		}
-	}
 
 	writeAdminJSON(w, http.StatusOK, view)
 }
