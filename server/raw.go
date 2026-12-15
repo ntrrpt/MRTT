@@ -77,6 +77,22 @@ type downlinkWorker struct {
 	done     chan struct{}
 	mu       sync.Mutex
 	closed   bool
+	lastRx   atomic.Int64 // unix ms последнего пакета от клиента (данные или keepalive)
+}
+
+// downlinkStaleAfter — сколько поток может молчать, прежде чем downlink
+// перестанет на него идти, пока у клиента есть потоки посвежее. Клиент шлёт
+// keepalive раз в 5 с (экран выключен — раз в 20 с). Поток, умерший без
+// DISCONNECT_RAW (сон телефона, смена сети, пропал relay), раньше получал свою
+// долю downlink до idleTimeout (90 с): после пробуждения клиент поднимал
+// новые потоки, а половина входящего трафика ещё полторы минуты уходила в
+// мёртвые relay.
+const downlinkStaleAfter = 30 * time.Second
+
+func (w *downlinkWorker) noteRx(now time.Time) { w.lastRx.Store(now.UnixMilli()) }
+
+func (w *downlinkWorker) stale(nowMS int64) bool {
+	return nowMS-w.lastRx.Load() > downlinkStaleAfter.Milliseconds()
 }
 
 func newDownlinkWorker(conn net.Conn, deviceID string) *downlinkWorker {
@@ -86,6 +102,7 @@ func newDownlinkWorker(conn net.Conn, deviceID string) *downlinkWorker {
 		sendCh:   make(chan []byte, downlinkWorkerBuf),
 		done:     make(chan struct{}),
 	}
+	w.noteRx(time.Now())
 	go w.run()
 	return w
 }
@@ -342,6 +359,17 @@ func (r *rawRouter) pickDownlinkConn(dst string, pktSize int) *downlinkWorker {
 		cs.chunkStartTs = now
 	}
 
+	if cs.workers[cs.rrIndex].stale(now) {
+		// Пропускаем молчащий поток, если у клиента есть живой; если молчат
+		// все (телефон спит), шлём как раньше — другого пути всё равно нет.
+		for step := 1; step < len(cs.workers); step++ {
+			next := (cs.rrIndex + step) % len(cs.workers)
+			if !cs.workers[next].stale(now) {
+				cs.rrIndex, cs.rrCount, cs.chunkStartTs = next, 0, now
+				break
+			}
+		}
+	}
 	w := cs.workers[cs.rrIndex]
 	cs.rrCount++
 	if cs.rrCount >= downlinkChunkSizeFor(pktSize) {
@@ -648,6 +676,7 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 			return
 		}
 		lastActivity = time.Now()
+		dlWorker.noteRx(lastActivity)
 		// Keepalive: первый байт 0xFF, размер переменный (25-44 байта,
 		// имитация OPUS-тишины — см. keepaliveMinSize/MaxSize в go_client/
 		// session.go). Раньше был жёстко 1 байт; первый байт настоящего
