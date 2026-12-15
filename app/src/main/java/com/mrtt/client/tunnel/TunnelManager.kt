@@ -73,6 +73,12 @@ object TunnelManager {
     @Volatile
     private var preserveVpnDuringReconnect = false
     private var softRetryJob: Job? = null
+    // Процесс, который мы сами погасили из-за сбоя подъёма RAW TUN: его выход
+    // не авария, перезапускать его watchdog не должен.
+    @Volatile private var rawSetupFailedProcess: Process? = null
+    // Процесс, погашенный посреди мягкого перезапуска: исход решает
+    // handleSwitchingStartFailed (мягкий повтор), читатель логов его не трогает.
+    @Volatile private var softRestartEndedProcess: Process? = null
     private var softRetryAttempts = 0
 
     private const val STALE_STATS_MS = 90_000L
@@ -369,6 +375,9 @@ object TunnelManager {
                 android.util.Log.d("MRTT", "start() ignored after prepare: already in progress")
                 return
             }
+            // Переподключение проверило сессию раньше, вне этого шлюза: Stop
+            // или смена профиля могли успеть между проверкой и публикацией.
+            if (isSwitching && currentParams !== params) return
             startJob = scope.launch {
             try {
                 // Дожидаемся завершения фонового teardown от предыдущего stop()
@@ -1333,6 +1342,11 @@ object TunnelManager {
                                         val msg = "Ошибка запуска raw-VPN: ${e.readableMessage()}"
                                         updateLog("rawtun_start_error", msg, 99, true)
                                         lastFatalError.value = msg
+                                        // go_client иначе вечно ждёт fd, воркеры живы, и
+                                        // туннель выглядит рабочим без единого пакета.
+                                        if (transportRestartInProgress) softRestartEndedProcess = observedProcess
+                                        else rawSetupFailedProcess = observedProcess
+                                        observedProcess.destroy()
                                     }
                                 }
                             }
@@ -1397,8 +1411,9 @@ object TunnelManager {
             } finally {
                 rawSetupJob?.cancel()
                 // Если процесс умер сам, ловим код выхода
+                var exitCode: Int? = null
                 try {
-                    val exitCode = observedProcess.exitValue()
+                    exitCode = observedProcess.exitValue()
                     if (exitCode != 0 && !transportRestartInProgress) {
                         updateLog("sys_exit", "Процесс крашнулся с кодом $exitCode", 99, true)
                     }
@@ -1410,10 +1425,23 @@ object TunnelManager {
                 if (process === observedProcess) {
                     process = null
                     interruptDiagnostics()
-                    if (!transportRestartInProgress) {
-                        markRunning(false)
+                    if (!transportRestartInProgress && softRestartEndedProcess !== observedProcess) {
+                        // 0 — клиент сам завершил работу, 1 — ошибка конфигурации
+                        // (log.Fatal): повтор бессмыслен. Паника Go (2) или
+                        // убийство сигналом (128+N) — авария: раньше читатель
+                        // успевал снять running раньше watchdog, и перезапуск
+                        // «Процесс упал» не происходил никогда.
+                        val crashed = exitCode != null && exitCode != 0 && exitCode != 1 &&
+                            rawSetupFailedProcess !== observedProcess
+                        if (crashed && running.value && watchdogJob?.isActive == true) {
+                            updateLog("sys_exit_restart", "go_client завершился аварийно — перезапуск через watchdog", 50, true)
+                        } else {
+                            markRunning(false)
+                        }
                     }
                 }
+                if (rawSetupFailedProcess === observedProcess) rawSetupFailedProcess = null
+                if (softRestartEndedProcess === observedProcess) softRestartEndedProcess = null
             }
         }
     }
@@ -1607,10 +1635,15 @@ object TunnelManager {
     fun reconnectAll(reason: String, force: Boolean = false, preserveVpn: Boolean = false) {
         val params = currentParams ?: return
         val context = lastContext?.get() ?: return
+        val requestedAt = System.currentTimeMillis()
 
         scope.launch {
             reconnectMutex.withLock {
                 val now = System.currentTimeMillis()
+                // Пока ждали mutex, начался более новый перезапуск: он уже учёл
+                // это событие. Иначе дребезг сети ставил в очередь несколько
+                // принудительных рестартов, и поздний гасил только что поднятый.
+                if (lastReconnectAtMs >= requestedAt) return@launch
                 if (!force && now - lastReconnectAtMs < MIN_RECONNECT_INTERVAL_MS) {
                     updateLog("reconnect_skip", "Переподключение уже выполняется…", 50, false)
                     return@launch
@@ -1679,16 +1712,21 @@ object TunnelManager {
         lastDownlinkChangedAtMs = 0L
     }
 
-    private suspend fun awaitRawTunReady(timeoutMs: Long = 20_000L) {
+    // 60 с: RAWCONF при мягком перезапуске может идти через MDTT (до 20 с на
+    // подъём DNS-туннеля) и выдачу TURN. По таймауту гасим go_client этого
+    // поколения: иначе мягкий повтор ждал process == null и не наступал никогда.
+    private suspend fun awaitRawTunReady(timeoutMs: Long = 60_000L) {
         val deadline = System.currentTimeMillis() + timeoutMs
+        val proc = process
         while (System.currentTimeMillis() < deadline) {
             if (RawTunEngine.running) return
-            val proc = process
-            if (proc == null || !proc.isAlive) {
+            if (proc == null || !proc.isAlive || process !== proc) {
                 error("RAW: go_client завершился до подъёма TUN")
             }
             delay(100)
         }
+        softRestartEndedProcess = proc
+        proc?.destroy()
         error("RAW TUN не поднялся за ${timeoutMs / 1000} с")
     }
 
@@ -1837,7 +1875,13 @@ object TunnelManager {
         ManlCaptchaWebViewManager.cancelCaptcha()
 
         val paramsSnapshot = currentParams
-        currentParams = null
+        synchronized(startGate) {
+            // Одной операцией со start(): запуск, опубликованный параллельным
+            // переподключением после отмены выше, тоже гасится здесь.
+            currentParams = null
+            startJob?.cancel()
+            startJob = null
+        }
         stopJob = scope.launch(Dispatchers.IO) {
             runCatching { stopGoProcessGracefully() }
             if (paramsSnapshot?.isRawTunMode == true) {

@@ -510,12 +510,16 @@ class TunnelService : Service() {
                 // ~10 с). Ждём, пока они не ожили ПОСЛЕ смены сети, но не дольше
                 // 15 с: раньше ждали все 30 с окна и пропускали перезапуск, если
                 // старые потоки успели прислать статистику до смены сети.
-                while (System.currentTimeMillis() < minOf(wakeGraceUntilMs, changedAt + 15_000L)) {
+                // Раньше 12 с отчёт «воркеры живы» может прийти от старых потоков,
+                // которые ещё не заметили смену сети (окно живости Go ~10 с).
+                while (System.currentTimeMillis() < changedAt + 15_000L) {
                     if (!TunnelManager.running.value || isTunnelPaused) return@launch
-                    if (TunnelManager.hasHealthyRestartSince(changedAt)) return@launch
+                    if (System.currentTimeMillis() - changedAt >= 12_000L &&
+                        TunnelManager.hasHealthyRestartSince(changedAt)) return@launch
                     delay(1_000)
                 }
-                if (TunnelManager.hasHealthyRestartSince(changedAt)) return@launch
+                if (System.currentTimeMillis() - changedAt >= 12_000L &&
+                    TunnelManager.hasHealthyRestartSince(changedAt)) return@launch
             }
             val validationDeadline = System.currentTimeMillis() + 10_000L
             while (!hasValidatedUnderlyingNetwork() && System.currentTimeMillis() < validationDeadline) {
