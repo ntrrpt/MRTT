@@ -111,3 +111,21 @@ func TestQuotaCredsRefreshDue(t *testing.T) {
 		}
 	}
 }
+
+func TestGroupCredsGiveUpOnlyWhenAllGroupsExhausted(t *testing.T) {
+	cases := []struct {
+		exhausted, total int32
+		want             bool
+	}{
+		{1, 2, false}, // вторая группа ещё ждёт ответ провайдера
+		{2, 2, true},
+		{1, 1, true},
+		{1, 0, true}, // счётчик не задан: прежнее поведение одной группы
+		{0, 3, false},
+	}
+	for _, c := range cases {
+		if got := groupCredsAllExhausted(c.exhausted, c.total); got != c.want {
+			t.Fatalf("groupCredsAllExhausted(%d, %d) = %v, want %v", c.exhausted, c.total, got, c.want)
+		}
+	}
+}

@@ -77,6 +77,17 @@ func groupCredsRetryAllowed(failures int, anyGroupReady bool) bool {
 	return anyGroupReady || failures < 3
 }
 
+// credsGroupsTotal / credsGroupsExhausted — сколько групп запущено и сколько
+// из них исчерпали стартовые попытки кредов. Группа сдаётся только когда
+// сдались все: иначе быстрые отказы первой группы гасили её навсегда, пока
+// вторая ещё ждала медленный, но успешный ответ провайдера.
+var credsGroupsTotal, credsGroupsExhausted atomic.Int32
+
+// groupCredsAllExhausted — все запущенные группы исчерпали стартовые попытки.
+func groupCredsAllExhausted(exhausted, total int32) bool {
+	return exhausted >= max(total, 1)
+}
+
 // groupCredsRetryDelay — 2 → 4 → 8 → 16 → 30 с плюс разброс.
 func groupCredsRetryDelay(failures int) time.Duration {
 	return quotaRetryDelay(failures)
@@ -215,6 +226,7 @@ func WorkerGroup(
 	}
 	user, pass, turnURLs, err := getGroupCreds()
 	busyAttempt, failures := 0, 0
+	exhausted := false
 	for err != nil {
 		if ctx.Err() != nil {
 			return
@@ -234,7 +246,13 @@ func WorkerGroup(
 			// если другие группы поднялись, её потоки так и не появлялись, а
 			// сбой на старте (сеть после сна, MDTT, занятый VPS) гасил туннель.
 			if !groupCredsRetryAllowed(failures, diagCredsReadyAt.Load() != 0) {
-				return
+				if !exhausted {
+					exhausted = true
+					credsGroupsExhausted.Add(1)
+				}
+				if groupCredsAllExhausted(credsGroupsExhausted.Load(), credsGroupsTotal.Load()) {
+					return
+				}
 			}
 			delay = groupCredsRetryDelay(failures)
 			log.Printf("[ГРУППА #%d] Повтор запроса кредов через %d с", groupID, int(delay.Seconds()))
