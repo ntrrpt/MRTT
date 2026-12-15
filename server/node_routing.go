@@ -374,11 +374,24 @@ func (r *nodeRoutingRuntime) apply(settings exitSettings, sources map[netip.Addr
 	if err := nftNodeRouting(script + elements); err != nil {
 		return err
 	}
+	r.commitApplied(script, domains, profiles, kept)
+	return nil
+}
+
+// commitApplied records a table that reached the kernel and turns DNS
+// learning on for its domain profiles.
+func (r *nodeRoutingRuntime) commitApplied(script string, domains map[string]string,
+	profiles map[netip.Addr]nodeRoutingProfile, kept map[routingDNSAnswer]time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.script = script
 	r.domains = domains
 	r.profiles = profiles
+	// The first table creates the map: observeDNS writes to it as soon as
+	// watching is on, and a nil map there panics the whole server.
+	if r.pending == nil {
+		r.pending = make(map[routingDNSQuery]time.Time)
+	}
 	// Queries already sent stay pending for clients that keep domain rules:
 	// their replies are matched against the new profiles.
 	for query := range r.pending {
@@ -386,9 +399,11 @@ func (r *nodeRoutingRuntime) apply(settings exitSettings, sources map[netip.Addr
 			delete(r.pending, query)
 		}
 	}
+	if kept == nil {
+		kept = make(map[routingDNSAnswer]time.Time)
+	}
 	r.answers = kept
 	r.watching.Store(len(profiles) != 0)
-	return nil
 }
 
 func routingDNSPacket(packet []byte, reply bool) (routingDNSQuery, []byte, bool) {
@@ -447,6 +462,9 @@ func (r *nodeRoutingRuntime) observeDNS(packet []byte, reply bool) {
 			}
 		}
 		if len(r.pending) < 2048 {
+			if r.pending == nil {
+				r.pending = make(map[routingDNSQuery]time.Time)
+			}
 			r.pending[key] = now.Add(12 * time.Second)
 		}
 		return
