@@ -83,9 +83,18 @@ func groupCredsRetryAllowed(failures int, anyGroupReady bool) bool {
 // вторая ещё ждала медленный, но успешный ответ провайдера.
 var credsGroupsTotal, credsGroupsExhausted atomic.Int32
 
-// groupCredsAllExhausted — все запущенные группы исчерпали стартовые попытки.
-func groupCredsAllExhausted(exhausted, total int32) bool {
-	return exhausted >= max(total, 1)
+// credsStartedAt — когда клиент запустил группы (unix ms).
+var credsStartedAt atomic.Int64
+
+// credsStartWindow — общий срок старта: пока он не вышел, группа не сдаётся,
+// даже если все исчерпали попытки. Иначе последняя сдавшаяся группа уходила,
+// пока у другой ещё шла (и удавалась) следующая попытка.
+const credsStartWindow = 45 * time.Second
+
+// groupCredsGiveUp — сдаться ли группе: все группы исчерпали стартовые
+// попытки и общий срок старта вышел.
+func groupCredsGiveUp(exhausted, total int32, sinceStart time.Duration) bool {
+	return exhausted >= max(total, 1) && sinceStart >= credsStartWindow
 }
 
 // groupCredsRetryDelay — 2 → 4 → 8 → 16 → 30 с плюс разброс.
@@ -250,7 +259,8 @@ func WorkerGroup(
 					exhausted = true
 					credsGroupsExhausted.Add(1)
 				}
-				if groupCredsAllExhausted(credsGroupsExhausted.Load(), credsGroupsTotal.Load()) {
+				if groupCredsGiveUp(credsGroupsExhausted.Load(), credsGroupsTotal.Load(),
+					time.Since(time.UnixMilli(credsStartedAt.Load()))) {
 					return
 				}
 			}

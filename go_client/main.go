@@ -575,6 +575,7 @@ func main() {
 		}
 
 		gID := g + 1
+		credsStartedAt.CompareAndSwap(0, time.Now().UnixMilli())
 		credsGroupsTotal.Add(1)
 		wg.Add(1)
 		go func(groupID int, workerIds []int, startHashIndex int, waitR <-chan struct{}, sigR chan<- struct{}) {

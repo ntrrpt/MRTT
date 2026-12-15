@@ -113,19 +113,22 @@ func TestQuotaCredsRefreshDue(t *testing.T) {
 }
 
 func TestGroupCredsGiveUpOnlyWhenAllGroupsExhausted(t *testing.T) {
+	late := credsStartWindow
 	cases := []struct {
 		exhausted, total int32
+		since            time.Duration
 		want             bool
 	}{
-		{1, 2, false}, // вторая группа ещё ждёт ответ провайдера
-		{2, 2, true},
-		{1, 1, true},
-		{1, 0, true}, // счётчик не задан: прежнее поведение одной группы
-		{0, 3, false},
+		{1, 2, late, false},             // вторая группа ещё ждёт ответ провайдера
+		{2, 2, late, true},              // все исчерпали попытки, срок старта вышел
+		{2, 2, 10 * time.Second, false}, // у первой ещё может идти удачная попытка
+		{1, 1, late, true},
+		{1, 0, late, true}, // счётчик не задан: прежнее поведение одной группы
+		{0, 3, late, false},
 	}
 	for _, c := range cases {
-		if got := groupCredsAllExhausted(c.exhausted, c.total); got != c.want {
-			t.Fatalf("groupCredsAllExhausted(%d, %d) = %v, want %v", c.exhausted, c.total, got, c.want)
+		if got := groupCredsGiveUp(c.exhausted, c.total, c.since); got != c.want {
+			t.Fatalf("groupCredsGiveUp(%d, %d, %v) = %v, want %v", c.exhausted, c.total, c.since, got, c.want)
 		}
 	}
 }
