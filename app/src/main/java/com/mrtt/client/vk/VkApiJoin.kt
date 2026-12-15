@@ -2,8 +2,10 @@ package com.mrtt.client
 
 import android.content.Context
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -96,7 +98,9 @@ internal object VkApiJoin {
         } else DEFAULT_OK_ENDPOINT
     }
 
-    private suspend fun post(url: String, body: FormBody, ua: String): JSONObject {
+    // Вызывающие бывают на Main: синхронный execute() там падал с
+    // NetworkOnMainThreadException, ошибка глоталась, и вход шёл через WebView.
+    private suspend fun post(url: String, body: FormBody, ua: String): JSONObject = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
         val request = Request.Builder()
             .url(url)
@@ -105,7 +109,7 @@ internal object VkApiJoin {
             .header("Referer", "https://vk.ru/")
             .post(body)
             .build()
-        return client.newCall(request).execute().use { response ->
+        client.newCall(request).execute().use { response ->
             check(response.isSuccessful) { "VK HTTP ${response.code}" }
             JSONObject(response.body?.string().orEmpty())
         }

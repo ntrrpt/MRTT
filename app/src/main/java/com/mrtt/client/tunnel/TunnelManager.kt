@@ -72,6 +72,8 @@ object TunnelManager {
     private val reconnectMutex = Mutex()
     @Volatile
     private var preserveVpnDuringReconnect = false
+    private var softRetryJob: Job? = null
+    private var softRetryAttempts = 0
 
     private const val STALE_STATS_MS = 90_000L
     private const val HEALTH_CHECK_GRACE_MS = 120_000L
@@ -801,6 +803,25 @@ object TunnelManager {
         isConnecting.value = false
         markRunning(true)
         updateLog("soft_reconnect_fail", "⚠ Мягкое восстановление не удалось: $reason", 99, true)
+        scheduleSoftRetry()
+    }
+
+    /**
+     * Мягкое восстановление (VPN сохранён) упало до запуска go_client: процесса и
+     * watchdog нет, а туннель числится работающим и VPN гонит трафик в пустоту.
+     * Раньше на этом всё останавливалось до ручного переподключения; теперь
+     * пробуем снова через 10 → 20 → 40 → 60 с.
+     */
+    private fun scheduleSoftRetry() {
+        softRetryJob?.cancel()
+        val delayMs = min(60_000L, 10_000L shl softRetryAttempts.coerceAtMost(3))
+        softRetryAttempts = (softRetryAttempts + 1).coerceAtMost(10)
+        softRetryJob = scope.launch {
+            delay(delayMs)
+            if (running.value && currentParams != null && process == null && !isReconnecting.value) {
+                restartTransport("повтор после неудачного восстановления", force = true)
+            }
+        }
     }
 
     @SuppressLint("StaticFieldLeak")
@@ -1620,6 +1641,7 @@ object TunnelManager {
                     if (params.isRawTunMode) {
                         awaitRawTunReady()
                     }
+                    softRetryAttempts = 0
                 } catch (e: CancellationException) {
                     transportRestartInProgress = false
                     throw e
@@ -1778,6 +1800,9 @@ object TunnelManager {
             }
         }
         saveRemainingTraffic()
+        softRetryJob?.cancel()
+        softRetryJob = null
+        softRetryAttempts = 0
         startJob?.cancel()
         startJob = null
         try {

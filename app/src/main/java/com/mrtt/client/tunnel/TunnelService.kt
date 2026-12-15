@@ -186,7 +186,9 @@ class TunnelService : Service() {
                 }
             }
             "DEPLOY_STOP" -> {
-                if (!TunnelManager.running.value) {
+                // Туннель, который сейчас подключается или переподключается, деплой не трогает.
+                if (!TunnelManager.running.value && !TunnelManager.isConnecting.value &&
+                    !TunnelManager.isReconnecting.value) {
                     stopTunnel()
                 } else {
                     updateNotification("Туннель активен")
@@ -414,13 +416,18 @@ class TunnelService : Service() {
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) add("eth")
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) add("vpn")
         }.joinToString("+")
-        val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         val internet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        return "$transports|validated=$validated|internet=$internet"
+        return "$transports|internet=$internet"
     }
 
+    /**
+     * Отпечаток сетей для поиска смены сети. Раньше в него шли только сети с
+     * NET_CAPABILITY_VALIDATED: в сетях с белыми списками (проверка Android
+     * заблокирована) отпечаток всегда пуст и смена сети не замечалась вовсе.
+     * Флаг проверки в отпечаток не входит: его появление — не смена сети.
+     */
     private fun activeUnderlyingFingerprint(): String = networkCaps.mapNotNull { (network, caps) ->
-        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return@mapNotNull null
+        if (network !in activeNetworks) return@mapNotNull null
         val link = networkLinks[network] ?: return@mapNotNull null
         val addresses = link.linkAddresses.map { it.toString() }.sorted()
         val routes = link.routes.map { it.toString() }.sorted()
@@ -432,6 +439,12 @@ class TunnelService : Service() {
         if (fingerprint.isEmpty()) return
         if (lastUnderlyingFingerprint.isEmpty()) {
             lastUnderlyingFingerprint = fingerprint
+            // Первое событие после потери сети раньше просто запоминалось: если
+            // восстановление уже сдалось, туннель так и оставался без процесса.
+            if (recoveringFromNetworkLoss && !isTunnelPaused && TunnelManager.running.value &&
+                networkRecoveryJob?.isActive != true) {
+                scheduleNetworkReturnRecovery()
+            }
             return
         }
         if (fingerprint == lastUnderlyingFingerprint) return
@@ -469,7 +482,12 @@ class TunnelService : Service() {
                 if (!TunnelManager.running.value || isTunnelPaused) return@launch
                 delay(1_000)
             }
-            if (!TunnelManager.running.value || isTunnelPaused || !hasValidatedUnderlyingNetwork()) return@launch
+            if (!TunnelManager.running.value || isTunnelPaused || !hasUsableUnderlyingNetwork()) return@launch
+            if (!hasValidatedUnderlyingNetwork()) {
+                // Android не подтвердил сеть (белые списки, закрытая проверка
+                // connectivitycheck), но сеть есть: раньше туннель ждал вечно.
+                TunnelManager.addNetworkLog("[СЕТЬ] Android не подтвердил сеть за 30 с — подключаемся без подтверждения.")
+            }
             recoveringFromNetworkLoss = false
             performNetworkRecovery("сеть появилась")
         }
@@ -481,19 +499,33 @@ class TunnelService : Service() {
             if (!TunnelManager.running.value || isTunnelPaused) return@launch
             TunnelManager.addNetworkLog("[СЕТЬ] Сеть изменилась. Ждём стабилизации и переподключаемся.")
             delay(4_000)
-            if (!TunnelManager.running.value || isTunnelPaused ||
-                System.currentTimeMillis() < wakeGraceUntilMs || !hasValidatedUnderlyingNetwork()) return@launch
+            val graceLeft = wakeGraceUntilMs - System.currentTimeMillis()
+            if (graceLeft > 0) {
+                // После включения экрана сыплются события сети, а потоки проверяют
+                // себя сами. Раньше настоящая смена сети в эти 30 с терялась
+                // насовсем; теперь ждём конца окна и решаем по живости транспорта.
+                delay(graceLeft)
+                if (TunnelManager.hasRecentTransportActivity(15_000L)) return@launch
+            }
+            val validationDeadline = System.currentTimeMillis() + 10_000L
+            while (!hasValidatedUnderlyingNetwork() && System.currentTimeMillis() < validationDeadline) {
+                if (!TunnelManager.running.value || isTunnelPaused) return@launch
+                delay(1_000)
+            }
+            if (!TunnelManager.running.value || isTunnelPaused || !hasUsableUnderlyingNetwork()) return@launch
             performNetworkRecovery("смена сети")
         }
     }
 
     private suspend fun performNetworkRecovery(reason: String) {
-        if (!TunnelManager.running.value || isTunnelPaused || !hasValidatedUnderlyingNetwork()) return
+        if (!TunnelManager.running.value || isTunnelPaused || !hasUsableUnderlyingNetwork()) return
         lastNetworkRecoveryAttemptMs = System.currentTimeMillis()
         updateNotification("Переподключение...")
         TunnelManager.addNetworkLog("[СЕТЬ] Пересоздаём VPN и транспорт для новой сети.")
         TunnelManager.reconnectAll(reason, force = true)
     }
+
+    private fun hasUsableUnderlyingNetwork(): Boolean = activeNetworks.isNotEmpty()
 
     private fun hasValidatedUnderlyingNetwork(): Boolean = networkCaps.values.any {
         it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
@@ -549,13 +581,21 @@ class TunnelService : Service() {
                 "[СОН] Устройство проснулось (экран был выключен ${screenOffDurationMs / 1000} с); потоки проверяют себя сами."
             )
             delay(25_000)
-            if (!deviceWasInteractive || !TunnelManager.running.value || isTunnelPaused || !hasValidatedUnderlyingNetwork()) return@launch
+            if (!deviceWasInteractive || !TunnelManager.running.value || isTunnelPaused || !hasUsableUnderlyingNetwork()) return@launch
             if (TunnelManager.hasRecentTransportActivity(45_000L)) {
                 TunnelManager.addNetworkLog("[СОН] Туннель работает после пробуждения.")
                 return@launch
             }
+            // Недавний перезапуск по смене сети: раньше пробуждение тогда просто
+            // отменялось, даже если туннель так и не ожил. Ждём конца паузы и
+            // проверяем ещё раз.
+            val wait = 120_000L - (System.currentTimeMillis() - lastNetworkRecoveryAttemptMs)
+            if (wait > 0) {
+                delay(wait)
+                if (!deviceWasInteractive || !TunnelManager.running.value || isTunnelPaused ||
+                    !hasUsableUnderlyingNetwork() || TunnelManager.hasRecentTransportActivity(45_000L)) return@launch
+            }
             val now = System.currentTimeMillis()
-            if (now - lastNetworkRecoveryAttemptMs < 120_000L) return@launch
             lastNetworkRecoveryAttemptMs = now
             updateNotification("Восстановление после сна...")
             TunnelManager.addNetworkLog("[СОН] Туннель не ожил после пробуждения. Перезапускаем транспорт.")
