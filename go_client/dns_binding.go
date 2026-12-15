@@ -49,6 +49,24 @@ type dnsTunnel struct {
 // и раньше все запросы уходили в него до перезапуска всего клиента.
 const mdttStallFailures = 2
 
+// running возвращает адрес уже поднятого MDTT, не запуская его и не ожидая
+// идущего запуска; "" — туннеля сейчас нет.
+func (t *dnsTunnel) running() string {
+	if !t.mu.TryLock() {
+		return "" // идёт запуск: фоновый запрос подождёт следующего раза
+	}
+	defer t.mu.Unlock()
+	if t.endpoint == "" {
+		return ""
+	}
+	select {
+	case <-t.childDone:
+		return ""
+	default:
+		return t.endpoint
+	}
+}
+
 // mdttStalled решает, пора ли перезапускать MDTT: таймаут запроса (45 с)
 // сам по себе значит зависший туннель, прочие отказы — только подряд.
 func mdttStalled(failures int, timeout bool) bool {

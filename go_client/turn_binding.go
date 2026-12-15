@@ -315,7 +315,17 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 
 func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest) (*http.Response, error) {
 	endpoint := b.endpoint
-	if b.dns != nil {
+	if b.dns != nil && payload.Only {
+		// Отчёт о потоках (раз в 5 с, срок 10 с) только пользуется уже
+		// поднятым MDTT: подъём занимает до 20 с, и фоновый отчёт обрывал бы
+		// его по своему сроку, перезапуская MDTT по кругу. Поднимает туннель
+		// запрос кредов.
+		viaDNS := b.dns.running()
+		if viaDNS == "" {
+			return nil, errMDTTNotRunning
+		}
+		endpoint = viaDNS
+	} else if b.dns != nil {
 		viaDNS, err := b.dns.start(ctx)
 		if err != nil {
 			return nil, &mdttStartError{err}
@@ -377,6 +387,8 @@ func (r *mdttBody) Close() error {
 	r.report(nil)
 	return r.ReadCloser.Close()
 }
+
+var errMDTTNotRunning = errors.New("MDTT сейчас не поднят")
 
 // mdttStartError — запрос не ушёл: не поднялся сам DNS-туннель.
 type mdttStartError struct{ err error }
