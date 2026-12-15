@@ -235,6 +235,11 @@ func (c *Client) sendPipelinedMicroBurst(
 		} else {
 			item.rtt = item.receivedAt.Sub(firstSentAt)
 		}
+		if item.rtt <= 0 {
+			// Shorter than the clock resolution: count it as the smallest RTT,
+			// not as "no RTT", which zeroed the resolver's throughput.
+			item.rtt = time.Microsecond
+		}
 		item.bytesRx = len(packet.Payload)
 		rtt := item.rtt
 		bytesRx := item.bytesRx
@@ -283,6 +288,11 @@ func (c *Client) sendPipelinedMicroBurst(
 		result.ElapsedDuration = lastReceivedAt.Sub(firstSentAt)
 		if result.ElapsedDuration <= 0 {
 			result.ElapsedDuration = result.AverageRTT
+		}
+		if result.ElapsedDuration <= 0 {
+			// Every reply landed in one clock tick (coarse timers, loopback):
+			// the burst still delivered data, so keep the throughput positive.
+			result.ElapsedDuration = time.Microsecond
 		}
 
 		seconds := result.ElapsedDuration.Seconds()
