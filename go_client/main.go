@@ -366,7 +366,18 @@ func main() {
 			stream = 990
 			getStreamCache(stream).invalidate(stream)
 		}
-		u, p, urls, err := GetCreds(ctx, diagHash, stream)
+		var (
+			u, p string
+			urls []string
+			err  error
+		)
+		if activeTurnBinding != nil {
+			// GetCreds отдаёт кэш привязки; fresh после квоты 486 должен
+			// просить новые креды, как и воркеры.
+			u, p, urls, err = activeTurnBinding.requestCredentials(ctx, fresh)
+		} else {
+			u, p, urls, err = GetCreds(ctx, diagHash, stream)
+		}
 		if err != nil {
 			return nil, err
 		}

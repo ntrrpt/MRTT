@@ -110,7 +110,10 @@ func loadTurnBinding(peer string, networkDNS []string) (*turnBinding, error) {
 			// Without the pinned certificate nothing proves the DNS path ends at our server.
 			return nil, errors.New("для MDTT в профиле нет отпечатка сертификата сервера")
 		}
-		client.Timeout = 90 * time.Second // the first request also waits for the DNS session
+		// MDTT reports ready only after its DNS session is up, so this covers
+		// one HTTPS exchange: the server bounds the provider call to 25 s.
+		// A stall past it restarts MDTT (noteResult) within the start window.
+		client.Timeout = 45 * time.Second
 	}
 	var callSession string
 	if provider == "vk" {
@@ -329,10 +332,50 @@ func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := b.client.Do(req)
 	if b.dns != nil && ctx.Err() == nil {
-		// Любой HTTP-ответ значит, что туннель жив; сетевой отказ — нет.
-		b.dns.noteResult(endpoint, err)
+		if err != nil {
+			b.dns.noteResult(endpoint, err) // сетевой отказ: туннель под подозрением
+		} else {
+			// Заголовки ещё не значат, что туннель жив: тело (lease) могло
+			// застрять. Исход учитывается, когда тело дочитано или оборвалось.
+			resp.Body = &mdttBody{ReadCloser: resp.Body, note: func(err error) {
+				if ctx.Err() == nil {
+					b.dns.noteResult(endpoint, err)
+				}
+			}}
+		}
 	}
 	return resp, err
+}
+
+// mdttBody сообщает исход чтения ответа через MDTT один раз: EOF — туннель
+// жив, ошибка (таймаут клиента) — нет. Закрытие без чтения тела (ответ с
+// кодом отказа) — ответ пришёл, туннель жив.
+type mdttBody struct {
+	io.ReadCloser
+	note func(error)
+	done bool
+}
+
+func (r *mdttBody) report(err error) {
+	if !r.done {
+		r.done = true
+		r.note(err)
+	}
+}
+
+func (r *mdttBody) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if err == io.EOF {
+		r.report(nil)
+	} else if err != nil {
+		r.report(err)
+	}
+	return n, err
+}
+
+func (r *mdttBody) Close() error {
+	r.report(nil)
+	return r.ReadCloser.Close()
 }
 
 // mdttStartError — запрос не ушёл: не поднялся сам DNS-туннель.

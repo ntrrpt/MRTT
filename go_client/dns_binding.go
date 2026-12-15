@@ -49,7 +49,7 @@ type dnsTunnel struct {
 // и раньше все запросы уходили в него до перезапуска всего клиента.
 const mdttStallFailures = 2
 
-// mdttStalled решает, пора ли перезапускать MDTT: таймаут запроса (90 с)
+// mdttStalled решает, пора ли перезапускать MDTT: таймаут запроса (45 с)
 // сам по себе значит зависший туннель, прочие отказы — только подряд.
 func mdttStalled(failures int, timeout bool) bool {
 	return timeout || failures >= mdttStallFailures

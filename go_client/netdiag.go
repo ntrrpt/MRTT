@@ -775,6 +775,24 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 	rep.step("turn", diagRun, "Получаем relay…")
 	creds, err := cfg.Creds(ctx, false)
 	if err != nil {
+		if activeTurnBinding != nil {
+			// Креды выдаёт сервер по привязке: VK-хеши и капча тут ни при чём.
+			var startErr *mdttStartError
+			if errors.As(err, &startErr) {
+				rep.step("turn", diagFail, "MDTT не поднялся: "+shortErr(err))
+				return diagVerdict{Code: "mdtt_start", Sev: "error", Title: "Не поднялся DNS-туннель MDTT",
+					Text:  "Приложение не смогло установить MDTT для получения доступа к TURN. Проверьте интернет и DNS сети или смените DNS в настройках и повторите.",
+					Facts: withFact(facts, "error", shortErr(err))}
+			}
+			via := "сервер"
+			if activeTurnBinding.dns != nil {
+				via = "сервер через MDTT"
+			}
+			rep.step("turn", diagFail, "Привязка: "+via+" не выдал доступ к TURN: "+shortErr(err))
+			return diagVerdict{Code: "binding_creds", Sev: "error", Title: "Сервер не выдал доступ к TURN",
+				Text:  "Доступ к TURN по привязке не получен (" + via + "). Проверьте, что VPS доступен, а привязка и конфиг не истекли; при отказе провайдера повторите через минуту.",
+				Facts: withFact(facts, "error", shortErr(err))}
+		}
 		if getVkAuthMode() == vkAuthModeTeams {
 			rep.step("turn", diagFail, "VK Teams не выдал доступ к TURN: "+shortErr(err))
 			return diagVerdict{Code: "vk_creds", Sev: "error", Title: "VK Teams не выдал доступ к TURN",
