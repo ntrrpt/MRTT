@@ -59,10 +59,24 @@ func RequestConfig(conn net.Conn, localPort, deviceID, password string) (string,
 	return resp, nil
 }
 
+// isTunnelDataFrame — кадр данных туннеля, а не ответ на запрос конфига:
+// keepalive (0xFF) или IPv4-пакет. На повторном запросе сервер шлёт конфиг
+// уже после регистрации потока, и между фрагментами может прийти downlink
+// устройства, которое уже работает через другую группу.
+func isTunnelDataFrame(b []byte) bool {
+	if len(b) > 0 && b[0] == 0xFF {
+		return true
+	}
+	return len(b) >= 20 && b[0]>>4 == 4 && b[0]&0x0f >= 5 &&
+		int(b[2])<<8|int(b[3]) == len(b)
+}
+
 func readClientConfig(conn net.Conn, buffer []byte, frame string, retry func() error) (string, error) {
 	const maxChunks = 41 // 32 KiB in chunks of 800 bytes
 	var parts []string
-	for attempts := 0; attempts < 2*maxChunks; attempts++ {
+	// Первая отправка и два повтора по maxChunks фрагментов плюс запас на
+	// кадры данных: раньше 2*maxChunks не хватало уже на второй повтор.
+	for attempts := 0; attempts < 5*maxChunks; attempts++ {
 		fields := strings.SplitN(frame, "|", 4)
 		if len(fields) != 4 || fields[0] != "WGCONF2" || len(fields[3]) == 0 || len(fields[3]) > 800 {
 			return "", fmt.Errorf("некорректный фрагмент конфига")
@@ -84,6 +98,9 @@ func readClientConfig(conn net.Conn, buffer []byte, frame string, retry func() e
 		}
 		for {
 			n, err := conn.Read(buffer)
+			if err == nil && isTunnelDataFrame(buffer[:n]) {
+				continue
+			}
 			if err == nil {
 				frame = string(buffer[:n])
 				break
@@ -132,7 +149,12 @@ func requestRawConfig(conn net.Conn, deviceID, password string, routing bool) (i
 		if err = conn.SetReadDeadline(time.Now().Add(wait)); err != nil {
 			return "", "", 0, "", fmt.Errorf("установка дедлайна: %w", err)
 		}
-		n, err = conn.Read(b)
+		for {
+			n, err = conn.Read(b)
+			if err != nil || !isTunnelDataFrame(b[:n]) {
+				break
+			}
+		}
 		if err == nil {
 			break
 		}
