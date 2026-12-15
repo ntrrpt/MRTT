@@ -428,6 +428,9 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                                     if (accounts.isNotEmpty()) {
                                         bindConfigAccounts(context, server, accounts, lifetime, entry.password)
                                         setConfigDefaultProvider(context, server, entry.password, provider)
+                                        // Окно деталей строит ссылку из workerLimits; refresh() ещё не
+                                        // успел их перечитать, и первая ссылка выходила без prov:max.
+                                        workerLimits = workerLimits.copy(defaults = workerLimits.defaults + (entry.password to provider))
 
                                     }
                                 } catch (e: Exception) {
@@ -467,7 +470,9 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                 failure = ""
                 scope.launch {
                     try {
-                    val remaining = ((entry.expiresAt - System.currentTimeMillis() / 1000 + 86_399) / 86_400).coerceIn(1, 365).toInt()
+                    // expiresAt == 0 — бессрочный пароль: раньше привязка получала 1 день и слетала назавтра.
+                    val remaining = if (entry.expiresAt == 0L) 365 else
+                        ((entry.expiresAt - System.currentTimeMillis() / 1000 + 86_399) / 86_400).coerceIn(1, 365).toInt()
                     val result = AdminApiClient.updatePassword(
                         host = deployIp,
                         port = serverPort,
@@ -1000,7 +1005,8 @@ private fun ApplyAccountsToAllCard(
             scope.launch {
                 message = try {
                     for (entry in configs) {
-                        val days = ((entry.expiresAt - System.currentTimeMillis() / 1000 + 86_399) / 86_400).coerceIn(1, 365).toInt()
+                        val days = if (entry.expiresAt == 0L) 365 else
+                            ((entry.expiresAt - System.currentTimeMillis() / 1000 + 86_399) / 86_400).coerceIn(1, 365).toInt()
                         bindConfigAccounts(context, server, accounts, days, entry.password)
                         setConfigDefaultProvider(context, server, entry.password, provider)
                     }

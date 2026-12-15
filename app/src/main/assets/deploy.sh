@@ -986,6 +986,11 @@ setup_mrtt_service() {
         docker_lines=$'\n'"ExecStartPre=-${docker_bin} rm -f ${DOCKER_NAME}"$'\n'"ExecStop=${docker_bin} stop -t 10 ${DOCKER_NAME}"
     fi
 
+    # Drop-in старого каскада без его скрипта маршрутов не даёт mrtt.service запуститься.
+    if [ -f /etc/systemd/system/mrtt.service.d/90-mrtt-cascade.conf ] && [ ! -x /etc/mrtt-cascade/route ]; then
+        rm -f /etc/systemd/system/mrtt.service.d/90-mrtt-cascade.conf
+        rmdir /etc/systemd/system/mrtt.service.d 2>/dev/null || true
+    fi
     cat > /etc/systemd/system/mrtt.service << MRTTSVC
 [Unit]
 Description=MRTT Server
@@ -1090,6 +1095,9 @@ do_uninstall() {
         rm -f "$unit"
     done
     rm -rf /etc/mrtt-exit /etc/mrtt-cascade
+    # Drop-in каскада (ExecStartPre=/etc/mrtt-cascade/route ...) иначе ломает следующую установку.
+    rm -f /etc/systemd/system/mrtt.service.d/90-mrtt-cascade.conf
+    rmdir /etc/systemd/system/mrtt.service.d 2>/dev/null || true
     systemctl daemon-reload
 
     fw_cleanup_mrtt_rules

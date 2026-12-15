@@ -207,7 +207,7 @@ internal suspend fun bindConfigAccounts(context: Context, server: ManagedServer,
     val peer = "$address:${if (server.manualPortsEnabled) server.dtlsPort else 56000}"
     withContext(Dispatchers.IO) {
         val body = JSONObject().put("accounts", JSONArray(accounts.values.toList())).put("peer", peer)
-            .put("days", days.coerceIn(1, 365)).put("password", password)
+            .put("days", if (days <= 0) 365 else days.coerceAtMost(365)).put("password", password)
         ManagedServerSSH.connect(context, server).use { ssh ->
             val payload = body.toString().toByteArray()
             try {

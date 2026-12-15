@@ -248,9 +248,10 @@ private class SSHClient(private val session: Session, private val pass: String) 
 
         return try {
             channel = session.openChannel("exec") as ChannelExec
-            val cmd = if (command.contains("sudo") && !command.contains("sudo -S")) {
-                command.replace("sudo ", "sudo -S ")
-            } else command
+            // Пароль sudo читается из stdin только там, где команда сама просит
+            // sudo -S (rootCommand). Прежняя замена всех "sudo " портила
+            // "command -v sudo >/dev/null" и текст установщика внутри кавычек.
+            val cmd = command
 
             channel.setCommand(cmd)
             val outStream = channel.outputStream.also { remoteInput = it }
@@ -481,7 +482,7 @@ internal class ManagedServerSSH private constructor(private val session: Session
 
 private fun rootCommand(command: String): String {
     val quoted = shellQuote(command)
-    return "if command -v sudo >/dev/null 2>&1; then sudo bash -c $quoted; " +
+    return "if command -v sudo >/dev/null 2>&1; then sudo -S bash -c $quoted; " +
         "elif [ \"\$(id -u)\" = \"0\" ]; then bash -c $quoted; " +
         "else echo 'error: root privileges required and sudo not found'; exit 1; fi"
 }
