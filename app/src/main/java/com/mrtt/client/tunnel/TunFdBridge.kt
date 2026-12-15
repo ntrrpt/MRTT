@@ -37,6 +37,7 @@ object TunFdBridge {
     private const val TAG = "TunFdBridge"
     private const val CONNECT_RETRY_DELAY_MS = 200L
     private const val MAX_ATTEMPTS = 25 // 25 × 200мс = 5с общего окна ожидания
+    private const val ACK_TIMEOUT_MS = 3_000
 
     /** Голое имя сокета (без "@") — то же имя должен слушать go_client (-tun-fd-sock). */
     fun newSocketName(): String = "mrtt_tun_fd_${android.os.Process.myPid()}_${System.nanoTime()}"
@@ -64,6 +65,10 @@ object TunFdBridge {
                 // Сами байты не важны — факт отправки несёт ancillary-данные с fd.
                 client.outputStream.write(1)
                 client.outputStream.flush()
+                // go_client подтверждает приём fd одним байтом. Без подтверждения
+                // повторяем: go_client после сбоя приёма снова слушает сокет.
+                client.soTimeout = ACK_TIMEOUT_MS
+                check(client.inputStream.read() == 1) { "go_client не подтвердил приём fd" }
                 diag("TUN fd отправлен в go_client через $name (попытка #$attempt)")
                 return@withContext
             } catch (e: Exception) {

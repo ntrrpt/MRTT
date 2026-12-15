@@ -63,6 +63,9 @@ object TunnelManager {
     private var wrapAuthTimeoutCount = 0
     private var processStartedAtMs = 0L
     private var lastActiveAtMs = 0L
+    // Сессия (до Stop) хоть раз имела живых воркеров: временный отказ выдачи
+    // TURN после этого — повод перезапуститься, а не выключить VPN.
+    @Volatile private var sessionEverActive = false
     private var lastStatsReceivedAtMs = 0L
     @Volatile private var lastUplinkMb = 0.0
     @Volatile private var lastDownlinkMb = 0.0
@@ -358,6 +361,7 @@ object TunnelManager {
             wrapAuthTimeoutCount = 0
             processStartedAtMs = 0L
             lastActiveAtMs = 0L
+            sessionEverActive = false
             lastStatsReceivedAtMs = 0L
             resetTransportTrafficHealth()
             lastContext = java.lang.ref.WeakReference(appContext)
@@ -413,12 +417,12 @@ object TunnelManager {
                     throw e
                 } catch (e: Exception) {
                     updateLog("binding_error", e.message ?: "Не удалось прочитать привязку TURN. Импортируйте её заново.", 99, true)
-                    abortStart(isSwitching, "Ключ привязки недоступен")
+                    abortStart(isSwitching, params, "Ключ привязки недоступен")
                     return@launch
                 }
                 if (params.connectionPassword.isBlank()) {
                     updateLog("password_error", "Ошибка: пароль подключения не указан", 99, true)
-                    abortStart(isSwitching, "Пароль не указан")
+                    abortStart(isSwitching, params, "Пароль не указан")
                     return@launch
                 }
                 if (
@@ -428,7 +432,7 @@ object TunnelManager {
                         params.socksUsername.toByteArray().size > 255 || params.socksPassword.toByteArray().size > 255)
                 ) {
                     updateLog("socks_auth_error", "Ошибка: заполните корректные логин и пароль SOCKS5", 99, true)
-                    abortStart(isSwitching, "Не заполнены данные авторизации SOCKS5")
+                    abortStart(isSwitching, params, "Не заполнены данные авторизации SOCKS5")
                     return@launch
                 }
 
@@ -460,7 +464,7 @@ object TunnelManager {
                 
                 if (!binaryFile.exists()) {
                     updateLog("binary_error", "Ошибка: Бинарный файл не найден", 99, true)
-                    abortStart(isSwitching, "Бинарный файл не найден")
+                    abortStart(isSwitching, params, "Бинарный файл не найден")
                     return@launch
                 }
 
@@ -652,7 +656,7 @@ object TunnelManager {
                         50,
                         true
                     )
-                    abortStart(isSwitching, "DNS недоступен")
+                    abortStart(isSwitching, params, "DNS недоступен")
                     return@launch
                 } else {
                     updateLog("go_dns_precheck_ok", "[СЕТЬ] DNS доступен: ${dnsProbe.statusText}", 1, false)
@@ -693,7 +697,7 @@ object TunnelManager {
                         val msg = e.message ?: e::class.java.simpleName
                          updateLog("vk_auth_fail", "Ошибка авторизации ${if (personalMax) "MAX" else "VK"}: $msg", 99, true)
                         failConnectionPipeline(ConnectionStep.VK)
-                        abortStart(isSwitching, msg)
+                        abortStart(isSwitching, params, msg)
                         return@launch
                     }
                 } else {
@@ -701,7 +705,7 @@ object TunnelManager {
                 }
 
                 if (!isActive) {
-                    abortStart(isSwitching, "Подключение прервано")
+                    abortStart(isSwitching, params, "Подключение прервано")
                     return@launch
                 }
 
@@ -718,20 +722,33 @@ object TunnelManager {
                         ?.let { env["MRTT_DNS_TUNNEL_RESOLVERS"] = it }
                 }
 
-                process = pb.start()
-                processStartedAtMs = System.currentTimeMillis()
-                if (!screenOn) writeGoCommand("SCREEN_OFF")
-                wrapAuthTimeoutCount = 0
-                lastActiveAtMs = 0L
-                lastStatsReceivedAtMs = System.currentTimeMillis()
-                if (!isSwitching) {
-                    transportRestartInProgress = false
+                val started = pb.start()
+                // Отмена корутины не прерывает pb.start(): Stop или смена профиля
+                // могли пройти, пока процесс создавался, и teardown уже не увидел
+                // его. Публикуем процесс только для живой сессии, под тем же
+                // шлюзом, под которым Stop её снимает; иначе гасим сразу.
+                val accepted = synchronized(startGate) {
+                    if (!isActive || currentParams !== params) return@synchronized false
+                    process = started
+                    processStartedAtMs = System.currentTimeMillis()
+                    wrapAuthTimeoutCount = 0
+                    lastActiveAtMs = 0L
+                    lastStatsReceivedAtMs = System.currentTimeMillis()
+                    if (!isSwitching) {
+                        transportRestartInProgress = false
+                    }
+                    isConnecting.value = false
+                    markRunning(true)
+                    stats.value = "Ожидание данных..."
+                    startLogReader(params.profileId, binding, providerLabel)
+                    startWatchdog(appContext, params)
+                    true
                 }
-                isConnecting.value = false
-                markRunning(true)
-                stats.value = "Ожидание данных..."
-                startLogReader(params.profileId, binding, providerLabel)
-                startWatchdog(appContext, params)
+                if (!accepted) {
+                    started.destroy()
+                    return@launch
+                }
+                if (!screenOn) writeGoCommand("SCREEN_OFF")
 
             } catch (e: kotlinx.coroutines.CancellationException) {
                 if (!isSwitching) {
@@ -740,7 +757,9 @@ object TunnelManager {
                 }
                 throw e
             } catch (e: Exception) {
-                if (isSwitching) {
+                if (currentParams !== params) {
+                    // Сессию уже сняли или заменили: её ошибка не касается новой.
+                } else if (isSwitching) {
                     handleSwitchingStartFailed("Критическая ошибка: ${e.message}")
                 } else {
                     updateLog("critical_start_error", "Критическая ошибка запуска: ${e.message}", 99, true)
@@ -752,7 +771,9 @@ object TunnelManager {
         }
     }
 
-    private fun abortStart(isSwitching: Boolean, message: String) {
+    private fun abortStart(isSwitching: Boolean, params: TunnelParams, message: String) {
+        // Stop или смена профиля прошли, пока шёл запуск: не трогаем новую сессию.
+        if (currentParams !== params) return
         if (isSwitching) {
             handleSwitchingStartFailed(message)
         } else {
@@ -797,12 +818,20 @@ object TunnelManager {
         transportRestartInProgress = false
         isReconnecting.value = false
         updateLog("reconnect_fail", "❌ Переподключение не удалось: $reason", 99, true)
+        val failed = currentParams ?: return
         scope.launch(Dispatchers.Main) {
-            stop(force = true)
+            // Stop в очереди: к его выполнению мог стартовать другой профиль.
+            if (currentParams === failed) stop(force = true)
         }
     }
 
     private fun handleSwitchingStartFailed(reason: String) {
+        // Сессию уже остановили: не возвращаем running и не планируем повтор.
+        if (currentParams == null) {
+            transportRestartInProgress = false
+            isReconnecting.value = false
+            return
+        }
         if (!preserveVpnDuringReconnect) {
             handleReconnectFailed(reason)
             return
@@ -1088,6 +1117,7 @@ object TunnelManager {
                             activeWorkers.value = active
                             if (active > 0) {
                                 lastActiveAtMs = now
+                                sessionEverActive = true
                                 wrapAuthTimeoutCount = 0
                                 if (connectionPipeline.value.failed == null) {
                                     finishConnectionPipeline()
@@ -1341,7 +1371,7 @@ object TunnelManager {
                                         failConnectionPipeline(ConnectionStep.RAW)
                                         val msg = "Ошибка запуска raw-VPN: ${e.readableMessage()}"
                                         updateLog("rawtun_start_error", msg, 99, true)
-                                        lastFatalError.value = msg
+                                        if (!transportRestartInProgress) lastFatalError.value = msg
                                         // go_client иначе вечно ждёт fd, воркеры живы, и
                                         // туннель выглядит рабочим без единого пакета.
                                         if (transportRestartInProgress) softRestartEndedProcess = observedProcess
@@ -1413,8 +1443,12 @@ object TunnelManager {
                 // Если процесс умер сам, ловим код выхода
                 var exitCode: Int? = null
                 try {
+                    // EOF stdout может прийти чуть раньше, чем ядро завершит процесс.
+                    observedProcess.waitFor(500, java.util.concurrent.TimeUnit.MILLISECONDS)
                     exitCode = observedProcess.exitValue()
-                    if (exitCode != 0 && !transportRestartInProgress) {
+                    if (exitCode == 3 && !transportRestartInProgress) {
+                        updateLog("sys_exit", "Ни одна группа не получила доступ TURN (провайдер, MDTT или сеть недоступны)", 99, true)
+                    } else if (exitCode != 0 && !transportRestartInProgress) {
                         updateLog("sys_exit", "Процесс крашнулся с кодом $exitCode", 99, true)
                     }
                 } catch (_: IllegalThreadStateException) {
@@ -1431,7 +1465,11 @@ object TunnelManager {
                         // убийство сигналом (128+N) — авария: раньше читатель
                         // успевал снять running раньше watchdog, и перезапуск
                         // «Процесс упал» не происходил никогда.
+                        // 3 — все TURN-группы исчерпали попытки (временный отказ
+                        // провайдера, MDTT, сети): после рабочей сессии это повод
+                        // перезапуститься, на первом подключении — показать ошибку.
                         val crashed = exitCode != null && exitCode != 0 && exitCode != 1 &&
+                            (exitCode != 3 || sessionEverActive) &&
                             rawSetupFailedProcess !== observedProcess
                         if (crashed && running.value && watchdogJob?.isActive == true) {
                             updateLog("sys_exit_restart", "go_client завершился аварийно — перезапуск через watchdog", 50, true)
@@ -1532,6 +1570,11 @@ object TunnelManager {
             delay(10_000) // Даём 10 сек на старт
             while (isActive && running.value) {
                 val proc = process
+                if (proc != null && proc === rawSetupFailedProcess) {
+                    // Мы сами погасили его из-за сбоя подъёма RAW: ошибку
+                    // показывает читатель логов, перезапуск не нужен.
+                    return@launch
+                }
                 if (proc == null || !proc.isAlive) {
                     // Go-процесс мёртв! применяем экспоненциальный бэкофф перед перезапуском
                     val backoffMs = min(maxRestartBackoffSec * 1000L, (1000.0 * 2.0.pow(restartAttempts.toDouble())).toLong())
@@ -1541,7 +1584,10 @@ object TunnelManager {
                     delay(backoffMs)
                     if (running.value) {
                         restartAttempts = (restartAttempts + 1).coerceAtMost(6)
-                        reconnectAll("процесс упал")
+                        // VPN держим: временный сбой первого перезапуска (сеть ещё
+                        // поднимается, fd не передался) уходит в мягкие повторы,
+                        // а не выключает туннель.
+                        reconnectAll("процесс упал", preserveVpn = true)
                     }
                     return@launch // startWatchdog будет перезапущен из start()
                 }
@@ -1676,7 +1722,7 @@ object TunnelManager {
                     config.value = null
                     start(context, params, isSwitching = true)
                     startJob?.join()
-                    if (currentParams == null || process == null) return@withLock
+                    if (currentParams !== params || process == null) return@withLock
                     if (params.isRawTunMode) {
                         awaitRawTunReady()
                     }
@@ -1685,7 +1731,9 @@ object TunnelManager {
                     transportRestartInProgress = false
                     throw e
                 } catch (e: Exception) {
-                    handleSwitchingStartFailed(e.message ?: e::class.java.simpleName)
+                    if (currentParams === params) {
+                        handleSwitchingStartFailed(e.message ?: e::class.java.simpleName)
+                    }
                 } finally {
                     preserveVpnDuringReconnect = false
                     transportRestartInProgress = false
@@ -1844,11 +1892,18 @@ object TunnelManager {
             }
         }
         saveRemainingTraffic()
+        val paramsSnapshot = currentParams
+        synchronized(startGate) {
+            // Первым делом и одной операцией со start(): процесс, который
+            // запуск успел опубликовать до этой точки, гасят шаги ниже, а
+            // после неё запуск видит снятую сессию и сам гасит свой процесс.
+            currentParams = null
+            startJob?.cancel()
+            startJob = null
+        }
         softRetryJob?.cancel()
         softRetryJob = null
         softRetryAttempts = 0
-        startJob?.cancel()
-        startJob = null
         try {
             VkAuthWebViewManager.notifyCancelled()
         } catch (_: Exception) {
@@ -1874,14 +1929,6 @@ object TunnelManager {
         }
         ManlCaptchaWebViewManager.cancelCaptcha()
 
-        val paramsSnapshot = currentParams
-        synchronized(startGate) {
-            // Одной операцией со start(): запуск, опубликованный параллельным
-            // переподключением после отмены выше, тоже гасится здесь.
-            currentParams = null
-            startJob?.cancel()
-            startJob = null
-        }
         stopJob = scope.launch(Dispatchers.IO) {
             runCatching { stopGoProcessGracefully() }
             if (paramsSnapshot?.isRawTunMode == true) {

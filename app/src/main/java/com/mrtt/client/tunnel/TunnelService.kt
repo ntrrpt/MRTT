@@ -29,6 +29,8 @@ import kotlinx.coroutines.flow.collectLatest
 
 private const val TUNNEL_NOTIFICATION_CHANNEL_ID = NotificationHelper.TUNNEL_CHANNEL_ID
 private const val TUNNEL_NOTIFICATION_ID = 1
+// Окно живости Go при включённом экране (15 с) плюс запас на строку статистики.
+private const val NETWORK_HEALTH_SETTLE_MS = 17_000L
 
 class TunnelService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
@@ -510,15 +512,17 @@ class TunnelService : Service() {
                 // ~10 с). Ждём, пока они не ожили ПОСЛЕ смены сети, но не дольше
                 // 15 с: раньше ждали все 30 с окна и пропускали перезапуск, если
                 // старые потоки успели прислать статистику до смены сети.
-                // Раньше 12 с отчёт «воркеры живы» может прийти от старых потоков,
-                // которые ещё не заметили смену сети (окно живости Go ~10 с).
-                while (System.currentTimeMillis() < changedAt + 15_000L) {
+                // Go считает поток мёртвым после 15 с тишины (экран включён).
+                // Раньше 17 с «воркеры живы» может сообщить старый поток,
+                // получивший последний пакет ещё до смены сети; после 17 с
+                // живым считается только поток, что-то получивший уже после неё.
+                while (System.currentTimeMillis() < changedAt + 20_000L) {
                     if (!TunnelManager.running.value || isTunnelPaused) return@launch
-                    if (System.currentTimeMillis() - changedAt >= 12_000L &&
+                    if (System.currentTimeMillis() - changedAt >= NETWORK_HEALTH_SETTLE_MS &&
                         TunnelManager.hasHealthyRestartSince(changedAt)) return@launch
                     delay(1_000)
                 }
-                if (System.currentTimeMillis() - changedAt >= 12_000L &&
+                if (System.currentTimeMillis() - changedAt >= NETWORK_HEALTH_SETTLE_MS &&
                     TunnelManager.hasHealthyRestartSince(changedAt)) return@launch
             }
             val validationDeadline = System.currentTimeMillis() + 10_000L
