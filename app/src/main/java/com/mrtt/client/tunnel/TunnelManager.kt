@@ -182,7 +182,7 @@ object TunnelManager {
     /** TURN Dial (до 10 с) и Allocate с повтором по TCP. */
     private const val PIPELINE_TURN_STEP_TIMEOUT_MS = 25_000L
     /**
-     * Выдача TURN сервером (привязка): ядро само ограничивает её окном старта
+     * Креды получает само ядро (привязка, VK Teams): оно ограничивает выдачу окном старта
      * групп и завершается с понятной ошибкой; схема лишь страхует сверху.
      * Через MDTT: подъём туннеля до 20 с, обмен по DNS до 45 с и повтор после
      * перезапуска зависшего MDTT.
@@ -458,7 +458,8 @@ object TunnelManager {
                 activeProviderLabel = providerLabel
                 connectionPipeline.update { it.copy(credsLabel = if (binding?.hasDnsTunnel == true) "MDTT" else providerLabel) }
                 pipelineCredsTimeoutMs = when {
-                    binding == null -> 0L
+                    // VK Teams: звонок и креды создаёт само ядро после запуска.
+                    binding == null -> if (teamsMode) PIPELINE_BINDING_STEP_TIMEOUT_MS else 0L
                     binding.hasDnsTunnel -> PIPELINE_MDTT_STEP_TIMEOUT_MS
                     else -> PIPELINE_BINDING_STEP_TIMEOUT_MS
                 }
@@ -617,7 +618,11 @@ object TunnelManager {
                     }
                 }
 
-                if (binding == null && !params.goDnsArg.startsWith("custom:")) {
+                if (binding == null) {
+                // Свой DNS не проверяем заранее (адреса задал пользователь), но
+                // креды VK/MAX/Teams нужны и с ним: раньше условие на свой DNS
+                // пропускало весь блок, и ядро падало без -vk.
+                if (!params.goDnsArg.startsWith("custom:", ignoreCase = true)) {
                 setConnectionPipelineCurrent(ConnectionStep.DNS)
                 var dnsProbe = GoDnsProbe.check(params.goDnsArg, networkDns = networkDns)
                 if (isSwitching && !dnsProbe.reachable) {
@@ -679,10 +684,15 @@ object TunnelManager {
                     updateLog("go_dns_precheck_ok", "[СЕТЬ] DNS доступен: ${dnsProbe.statusText}", 1, false)
                     advanceConnectionPipeline(ConnectionStep.DNS, ConnectionStep.VK)
                 }
+                } else {
+                    advanceConnectionPipeline(ConnectionStep.DNS, ConnectionStep.VK)
+                }
 
                     if (teamsMode) {
                         cmd.addAll(listOf("-vk", SettingsStore.TEAMS_LINK_PLACEHOLDER))
-                        advanceConnectionPipeline(ConnectionStep.VK, ConnectionStep.WRAP)
+                        // Шаг кредов остаётся текущим до «Креды OK» ядра, а не
+                        // уходит в WRAP/TURN, где таймер шёл и во время выдачи.
+                        setConnectionPipelineCurrent(ConnectionStep.VK)
                     } else try {
                          val account = if (personalMax) "MAX" else "VK"
                          val credsByHash = if (personalMax) {
@@ -718,7 +728,7 @@ object TunnelManager {
                         return@launch
                     }
                 } else {
-                    // Креды получает само ядро (привязка или свой DNS): шаг кредов идёт до
+                    // Креды по привязке получает само ядро: шаг кредов идёт до
                     // «Креды OK», а не уходит в WRAP/TURN с лимитом 10 с, пока
                     // поднимается MDTT и идёт обмен с сервером.
                     advanceConnectionPipeline(ConnectionStep.DNS, ConnectionStep.VK)
