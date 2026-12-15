@@ -26,6 +26,8 @@ const (
 	maxAppAddress = "api.oneme.ru:443"
 	maxFrameLimit = 4 << 20
 	maxDecoded    = 8 << 20
+	// maxPushFramesPerReply bounds the provider events skipped while waiting for one reply.
+	maxPushFramesPerReply = 4096
 )
 
 const maxDesktopAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
@@ -166,7 +168,12 @@ func (s *maxAppSession) exchange(op uint16, request map[string]any) (map[string]
 	if _, err := io.Copy(s.conn, bytes.NewReader(frame)); err != nil {
 		return nil, err
 	}
-	for i := 0; i < 32; i++ {
+	// While the account is in use MAX pushes its events (new messages, typing,
+	// read marks, presence) into this session between our request and its
+	// reply. 32 frames ran out when the owner was writing in MAX, and the
+	// exchange failed as if the session was gone. The conn carries the
+	// lease deadline, so the bound only guards against an endless stream.
+	for i := 0; i < maxPushFramesPerReply; i++ {
 		var header [10]byte
 		if _, err := io.ReadFull(s.conn, header[:]); err != nil {
 			return nil, err

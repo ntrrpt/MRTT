@@ -94,6 +94,10 @@ internal class PersonalMax(context: Context) {
         val socket = http.newWebSocket(Request.Builder().url("wss://api.oneme.ru/websocket")
             .header("Origin", "https://web.max.ru").header("User-Agent", DESKTOP_AGENT).build(), object : WebSocketListener() {
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    // Уведомления сервера (cmd 0) — сообщения, набор текста, статусы
+                    // в чатах аккаунта. Когда пользователь пишет в MAX, их много;
+                    // в очередь ответов они не попадают и не могут её переполнить.
+                    if (bytes.size >= 10 && bytes[0].toInt() == 10 && bytes[1].toInt() == MaxFrames.CMD_PUSH) return
                     if (bytes.size > 4 shl 20 || messages.trySend(bytes.toByteArray()).isFailure) {
                         messages.close(IllegalStateException("Некорректный ответ MAX"))
                         webSocket.cancel()
@@ -110,15 +114,18 @@ internal class PersonalMax(context: Context) {
                 val id = ++seq
                 check(socket.send(MaxFrames.encode(id, op, payload).toByteString())) { "MAX разорвал соединение" }
                 repeat(64) {
-                    val answer = MaxFrames.decode(messages.receive())
-                    if (answer.seq == id && answer.opcode == op) {
-                        if (answer.cmd == 3) {
-                            val name = answer.payload["error"]?.toString().orEmpty()
-                            check(name.isNotBlank() && !name.startsWith("login.")) { "MAX отклонил сессию. Привяжите аккаунт повторно." }
-                            error("MAX отказал: $name")
-                        }
-                        if (answer.cmd == 1) return answer.payload
+                    val raw = messages.receive()
+                    val head = MaxFrames.header(raw) ?: return@repeat
+                    // Чужой кадр (не наш seq/opcode) не разбираем: его тело может
+                    // быть в неподдерживаемом сжатии, но к запросу оно не относится.
+                    if (head.seq != id || head.opcode != op || head.cmd == MaxFrames.CMD_PUSH) return@repeat
+                    val answer = MaxFrames.decode(raw)
+                    if (answer.cmd == 3) {
+                        val name = answer.payload["error"]?.toString().orEmpty()
+                        check(name.isNotBlank() && !name.startsWith("login.")) { "MAX отклонил сессию. Привяжите аккаунт повторно." }
+                        error("MAX отказал: $name")
                     }
+                    if (answer.cmd == 1) return answer.payload
                 }
                 error("MAX не ответил на запрос")
             }

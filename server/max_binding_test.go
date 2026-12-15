@@ -215,7 +215,36 @@ func TestMAXAppTransportAndLoginRefusal(t *testing.T) {
 	}
 }
 
+// The owner writing in MAX makes the provider push events into the binding
+// session between a request and its reply; they must not break the exchange.
+func TestMAXExchangeSkipsProviderPushes(t *testing.T) {
+	client, server := net.Pipe()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	transport := maxAuthTransport{dialApp: func(context.Context) (net.Conn, error) { return client, nil }}
+	done := make(chan error, 1)
+	go func() {
+		defer server.Close()
+		done <- fakeMAXAppWithPushes(server, false, 100)
+	}()
+	account := maxAccount{
+		Transport: "app", Token: "original-app-token", DeviceID: "app-device",
+		UserAgent: map[string]string{"deviceType": "ANDROID"},
+	}
+	token, err := transport.callToken(ctx, account, func(string) error { return nil })
+	if fakeErr := <-done; fakeErr != nil {
+		t.Fatal(fakeErr)
+	}
+	if err != nil || token != "app-call-token" {
+		t.Fatalf("exchange broken by provider pushes: %q %v", token, err)
+	}
+}
+
 func fakeMAXApp(conn net.Conn, refused bool) error {
+	return fakeMAXAppWithPushes(conn, refused, 0)
+}
+
+func fakeMAXAppWithPushes(conn net.Conn, refused bool, pushes int) error {
 	for _, opcode := range []uint16{6, 19, 8, 158} {
 		var header [10]byte
 		if _, err := io.ReadFull(conn, header[:]); err != nil {
@@ -255,6 +284,14 @@ func fakeMAXApp(conn net.Conn, refused bool) error {
 			body = enc.EncodeAll(body, nil)
 			enc.Close()
 			binary.BigEndian.PutUint32(header[6:], uint32(len(body))|0xff000000)
+		}
+		for i := 0; i < pushes; i++ {
+			// A new-message event (cmd 0, opcode 128) with an undecodable zstd body
+			// and the same seq as the pending request.
+			push := []byte{10, 0, header[2], header[3], 0, 128, 0xff, 0, 0, 4, 1, 2, 3, 4}
+			if _, err := conn.Write(push); err != nil {
+				return err
+			}
 		}
 		if _, err := conn.Write(append(header[:], body...)); err != nil {
 			return err

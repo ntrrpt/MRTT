@@ -13,6 +13,23 @@ import java.io.ByteArrayOutputStream
 internal object MaxFrames {
     class Frame(val cmd: Int, val seq: Int, val opcode: Int, val payload: Map<String, Any?>)
 
+    /** Заголовок кадра без разбора тела. */
+    class Header(val cmd: Int, val seq: Int, val opcode: Int)
+
+    /** Команда кадра: 0 — запрос/уведомление от сервера MAX, 1 — ответ, 3 — отказ. */
+    const val CMD_PUSH = 0
+
+    /**
+     * Читает только заголовок. Уведомления MAX (новые сообщения, набор текста,
+     * статусы) приходят в ту же сессию, их тело разбирать незачем: раньше каждое
+     * разбиралось целиком, и сжатое zstd уведомление о сообщении, написанном
+     * пользователем в своём клиенте MAX, обрывало получение TURN.
+     */
+    fun header(frame: ByteArray): Header? {
+        if (frame.size < 10 || frame[0].toInt() != 10) return null
+        return Header(frame[1].u(), (frame[2].u() shl 8) or frame[3].u(), (frame[4].u() shl 8) or frame[5].u())
+    }
+
     fun encode(seq: Int, opcode: Int, payload: Map<String, Any?>): ByteArray {
         val body = ByteArrayOutputStream().also { pack(it, payload) }.toByteArray()
         require(body.size < 1 shl 24)

@@ -47,4 +47,17 @@ class MaxFramesTest {
         assertNull(frame.payload["id"])
         assertEquals(true, frame.payload["ok"])
     }
+
+    @Test
+    fun pushHeaderIsReadWithoutDecodingItsBody() {
+        // Уведомление о сообщении (cmd 0, opcode 128) со сжатием zstd: тело не
+        // разбирается, иначе привязка MAX падала, когда пользователь писал в чатах.
+        val push = byteArrayOf(10, 0, 0, 7, 0, 128.toByte(), 0xff.toByte(), 0, 0, 4, 1, 2, 3, 4)
+        val head = MaxFrames.header(push)!!
+        assertEquals(MaxFrames.CMD_PUSH, head.cmd)
+        assertEquals(7, head.seq)
+        assertEquals(128, head.opcode)
+        assertThrows(IllegalArgumentException::class.java) { MaxFrames.decode(push) }
+        assertNull(MaxFrames.header(byteArrayOf(9, 1, 0)))
+    }
 }
