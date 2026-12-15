@@ -194,7 +194,7 @@ internal fun ServerInstallDialog(server: ManagedServer, uninstall: Boolean = fal
                     val app = context.applicationContext
                     try {
                         DeployManager.init(app)
-                        app.startForegroundService(Intent(app, TunnelService::class.java).apply { action = "DEPLOY_START" })
+                        app.startForegroundService(Intent(app, TunnelService::class.java).apply { action = "UNINSTALL_START" })
                         DeployManager.startDeploy()
                         withContext(Dispatchers.IO) {
                             val script = app.assets.open("deploy.sh").use { it.readBytes() }

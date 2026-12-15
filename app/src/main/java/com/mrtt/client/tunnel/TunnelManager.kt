@@ -1616,6 +1616,9 @@ object TunnelManager {
                     return@launch
                 }
                 lastReconnectAtMs = now
+                // Stop или смена профиля, пока ждали reconnectMutex: старые
+                // параметры поднимать нельзя.
+                if (currentParams !== params) return@launch
 
                 isReconnecting.value = true
                 transportRestartInProgress = true
@@ -1628,6 +1631,9 @@ object TunnelManager {
                             RawTunEngine.prepareForTransportRestart()
                         }
                     }
+                    // Stop пришёл, пока освобождался UDP-порт: раньше после этого
+                    // старый транспорт всё равно поднимался в фоне.
+                    if (currentParams !== params) return@withLock
                     activeWorkers.value = 0
                     processStartedAtMs = 0L
                     lastActiveAtMs = 0L

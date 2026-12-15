@@ -171,8 +171,13 @@ class TunnelService : Service() {
                 }
             }
             "STOP" -> stopTunnel()
-            "DEPLOY_START" -> {
-                val notification = createNotification("Установка на сервер...", "DEPLOY_CANCEL", "Отменить")
+            "DEPLOY_START", "UNINSTALL_START" -> {
+                // Удаление MRTT идёт отдельным SSH-сеансом вне очереди установки и
+                // прервать его нельзя: кнопка «Отменить» лишь писала в журнал об
+                // отмене и снимала блокировку, пока команда на VPS продолжалась.
+                val notification = if (intent.action == "UNINSTALL_START") {
+                    createNotification("Удаление MRTT с сервера...", actionName = null)
+                } else createNotification("Установка на сервер...", "DEPLOY_CANCEL", "Отменить")
                 startPersistentForeground(notification)
                 acquireWakeLock()
                 if (!TunnelManager.running.value && !TunnelManager.isConnecting.value &&
@@ -498,14 +503,19 @@ class TunnelService : Service() {
         networkRecoveryJob = TunnelManager.scope.launch(Dispatchers.Main.immediate) {
             if (!TunnelManager.running.value || isTunnelPaused) return@launch
             TunnelManager.addNetworkLog("[СЕТЬ] Сеть изменилась. Ждём стабилизации и переподключаемся.")
+            val changedAt = System.currentTimeMillis()
             delay(4_000)
-            val graceLeft = wakeGraceUntilMs - System.currentTimeMillis()
-            if (graceLeft > 0) {
-                // После включения экрана сыплются события сети, а потоки проверяют
-                // себя сами. Раньше настоящая смена сети в эти 30 с терялась
-                // насовсем; теперь ждём конца окна и решаем по живости транспорта.
-                delay(graceLeft)
-                if (TunnelManager.hasRecentTransportActivity(15_000L)) return@launch
+            if (wakeGraceUntilMs > System.currentTimeMillis()) {
+                // После включения экрана потоки проверяют себя сами (окно живости
+                // ~10 с). Ждём, пока они не ожили ПОСЛЕ смены сети, но не дольше
+                // 15 с: раньше ждали все 30 с окна и пропускали перезапуск, если
+                // старые потоки успели прислать статистику до смены сети.
+                while (System.currentTimeMillis() < minOf(wakeGraceUntilMs, changedAt + 15_000L)) {
+                    if (!TunnelManager.running.value || isTunnelPaused) return@launch
+                    if (TunnelManager.hasHealthyRestartSince(changedAt)) return@launch
+                    delay(1_000)
+                }
+                if (TunnelManager.hasHealthyRestartSince(changedAt)) return@launch
             }
             val validationDeadline = System.currentTimeMillis() + 10_000L
             while (!hasValidatedUnderlyingNetwork() && System.currentTimeMillis() < validationDeadline) {
@@ -521,8 +531,11 @@ class TunnelService : Service() {
         if (!TunnelManager.running.value || isTunnelPaused || !hasUsableUnderlyingNetwork()) return
         lastNetworkRecoveryAttemptMs = System.currentTimeMillis()
         updateNotification("Переподключение...")
-        TunnelManager.addNetworkLog("[СЕТЬ] Пересоздаём VPN и транспорт для новой сети.")
-        TunnelManager.reconnectAll(reason, force = true)
+        TunnelManager.addNetworkLog("[СЕТЬ] Перезапускаем транспорт для новой сети.")
+        // Сбой DNS/VK сразу после появления сети раньше выключал туннель насовсем
+        // (reconnectAll без preserveVpn → stop). Мягкий перезапуск при сбое
+        // повторяется через 10–60 с, пока сеть не заработает.
+        TunnelManager.restartTransport(reason, force = true)
     }
 
     private fun hasUsableUnderlyingNetwork(): Boolean = activeNetworks.isNotEmpty()
@@ -727,18 +740,20 @@ class TunnelService : Service() {
         NotificationHelper.ensureTunnelChannel(this)
     }
 
-    private fun createNotification(text: String, actionName: String = "STOP", actionTitle: String = "Отключить"): Notification {
+    private fun createNotification(text: String, actionName: String? = "STOP", actionTitle: String = "Отключить"): Notification {
         val openIntent = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         
-        val stopIntent = PendingIntent.getService(
-            this, if (actionName == "STOP") 1 else 2,
-            Intent(this, TunnelService::class.java).apply { action = actionName },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
+        val stopIntent = actionName?.let { name ->
+            PendingIntent.getService(
+                this, if (name == "STOP") 1 else 2,
+                Intent(this, TunnelService::class.java).apply { action = name },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+        }
 
         return NotificationCompat.Builder(this, TUNNEL_NOTIFICATION_CHANNEL_ID)
             .setContentTitle("MRTT")
@@ -747,7 +762,7 @@ class TunnelService : Service() {
             .setOngoing(true)
             .setLocalOnly(true)
             .setContentIntent(openIntent)
-            .addAction(R.drawable.ic_stop, actionTitle, stopIntent)
+            .apply { if (stopIntent != null) addAction(R.drawable.ic_stop, actionTitle, stopIntent) }
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFAULT)
             // ВАЖНО: Делаем уведомление публичным (видимым на локскрине)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
