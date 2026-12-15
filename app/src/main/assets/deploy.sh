@@ -533,6 +533,7 @@ upgrade_paths=(
     /etc/systemd/system/mdtt.service /etc/mdtt /etc/sysctl.d/99-mrtt.conf
 )
 upgrade_started=0
+fresh_install_started=0
 legacy10=0
 legacy_backup=""
 legacy_container_running=0
@@ -680,6 +681,12 @@ finish_install() {
         else
             log_error "Автоматический откат неполный. Резервная копия: ${legacy_backup:-$upgrade_backup}"
         fi
+    fi
+    if [ "$status" -ne 0 ] && [ "$fresh_install_started" = 1 ]; then
+        # Первая установка без прежней версии: откатывать нечего, но сервис с
+        # ключами, которых приложение не сохранило, работать не должен.
+        log_warn "Установка не завершена — останавливаю MRTT и MDTT"
+        systemctl disable --now mdtt mrtt >/dev/null 2>&1 || true
     fi
     if [ "$restore_failed" = 0 ] && [ -n "$upgrade_backup" ]; then
         rm -rf -- "$upgrade_backup"
@@ -1195,7 +1202,7 @@ main() {
     stage_current_upgrade
     if [ "$USE_DOCKER" = 1 ]; then setup_docker_runtime; fi
 
-    if [ -n "$upgrade_backup" ]; then upgrade_started=1; fi
+    if [ -n "$upgrade_backup" ]; then upgrade_started=1; else fresh_install_started=1; fi
     mrtt_cleanup || die "Не удалось подготовить прежнюю установку к обновлению"
     setup_sysctl
     setup_nat_and_firewall

@@ -139,7 +139,8 @@ peer=${4:-}
 device=${5:-}
 [[ $staging =~ ^/etc/\.mrtt-exit\.[A-Za-z0-9]{8}$ && -d $staging && ! -L $staging ]]
 if [[ $action == install ]]; then
-    [[ $peer =~ ^[A-Za-z0-9.-]+:[0-9]{1,5}$ && $device =~ ^mrtt-exit-[a-f0-9]{32}$ ]]
+    [[ $device =~ ^mrtt-exit-[a-f0-9]{32}$ && $peer =~ ^[A-Za-z0-9.-]+:([0-9]{1,5})$ ]]
+    (( 10#${BASH_REMATCH[1]} >= 1 && 10#${BASH_REMATCH[1]} <= 65535 ))
     test -x "$staging/client" && test -s "$staging/password"
 else
     ensure_tools

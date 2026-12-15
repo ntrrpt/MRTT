@@ -103,9 +103,14 @@ internal fun ServerCascadeDialog(entry: ManagedServer, servers: List<ManagedServ
                             }
                             try {
                                 ssh.runRoot("$command install '$stage' '$peer' '$device'", errorMessage = { output ->
-                                    if (output.lines().any { it.trim() == "blocked" })
-                                        "Выбранный выход не заработал за 25 с. Прежний каскад восстановлен."
-                                    else null
+                                    val lines = output.lines().map(String::trim)
+                                    when {
+                                        "rollback_failed" in lines ->
+                                            "Выбранный выход не заработал, и прежний каскад восстановить не удалось. Проверьте входной VPS."
+                                        "blocked" in lines ->
+                                            "Выбранный выход не заработал за 25 с. Прежний каскад восстановлен."
+                                        else -> null
+                                    }
                                 })
                             } catch (e: Exception) {
                                 // Отказ или обрыв SSH: отзываем новый доступ, только если
