@@ -34,3 +34,33 @@ func TestKeptAnswersSurviveClientChurn(t *testing.T) {
 		t.Fatalf("kept answers of a client in another profile: %v", kept)
 	}
 }
+
+func TestRouteSetDomainsTrackRulesAbove(t *testing.T) {
+	settings := func(first []string) exitSettings {
+		return exitSettings{RoutingProfiles: []nodeRoutingProfile{{ID: "p1", Rules: []nodeRoute{
+			{Domains: first}, {Networks: []string{"10.0.0.0/8"}}, {Domains: []string{"example.com"}},
+		}}}}
+	}
+	before := routeSetDomains(settings([]string{"a.org"}))
+	after := routeSetDomains(settings([]string{"a.org", "*.com"}))
+	set := routeSet("p1", 2)
+	if before[set] == after[set] {
+		t.Fatal("a change in a rule above did not change the set signature")
+	}
+	if _, ok := before[routeSet("p1", 1)]; ok {
+		t.Fatal("a rule without domains got a domain set")
+	}
+}
+
+func TestKeptAnswersExpireWithTheKernelElement(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	a, dst := netip.MustParseAddr("10.77.0.2"), netip.MustParseAddr("203.0.113.7")
+	profile := nodeRoutingProfile{ID: "p1", Rules: []nodeRoute{{Domains: []string{"example.com"}}}}
+	set := routeSet("p1", 0)
+	domains := map[string]string{set: "example.com"}
+	answers := map[routingDNSAnswer]time.Time{{a, dst, set}: now.Add(1900 * time.Millisecond)}
+	kept, elements := keptAnswers(answers, domains, domains, map[netip.Addr]nodeRoutingProfile{a: profile}, now)
+	if !strings.Contains(elements, "timeout 1s") || !kept[routingDNSAnswer{a, dst, set}].Equal(now.Add(time.Second)) {
+		t.Fatalf("kept %v, elements %q", kept, elements)
+	}
+}

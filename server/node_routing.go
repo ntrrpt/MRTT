@@ -93,13 +93,31 @@ func routeMark(table int) string {
 	return fmt.Sprintf("0x%x", (0x5000+table)<<16)
 }
 
+// nftApplyTimeout bounds a table rebuild: DNS replies wait for it (up to
+// nftDNSTimeout) and the exit sync holds its lock meanwhile.
+const nftApplyTimeout = 10 * time.Second
+
 func nftNodeRouting(body string) error {
-	return nftNodeRoutingContext(context.Background(), body)
+	ctx, cancel := context.WithTimeout(context.Background(), nftApplyTimeout)
+	defer cancel()
+	return nftNodeRoutingContext(ctx, body)
 }
 
-// nftDNSTimeout bounds the nft run a DNS reply waits for: the raw downlink
-// reader is blocked meanwhile, for every client of the interface.
+// nftDNSTimeout bounds everything a DNS reply waits for, the kernel lock
+// and the nft run together: the raw downlink reader is blocked meanwhile,
+// for every client of the interface.
 const nftDNSTimeout = 2 * time.Second
+
+// lockUntil takes mu unless the deadline passes first.
+func lockUntil(mu *sync.Mutex, deadline time.Time) bool {
+	for !mu.TryLock() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return true
+}
 
 func nftNodeRoutingContext(ctx context.Context, body string) error {
 	cmd := exec.CommandContext(ctx, "nft", "-f", "-")
@@ -134,13 +152,19 @@ type nodeRoutingRuntime struct {
 	domains map[string]string
 }
 
-// routeSetDomains maps every domain set of the settings to its domain list.
+// routeSetDomains maps every domain set of the settings to the domain lists
+// of its rule and of every domain rule above it. A name takes the first rule
+// that matches it, so a change above can move the name to another set: the
+// addresses learned for the old set must not outlive that change.
 func routeSetDomains(settings exitSettings) map[string]string {
 	sets := make(map[string]string)
 	for _, profile := range settings.RoutingProfiles {
+		var above strings.Builder
 		for index, rule := range profile.Rules {
 			if len(rule.Domains) != 0 {
-				sets[routeSet(profile.ID, index)] = strings.Join(rule.Domains, "\x00")
+				above.WriteString(strings.Join(rule.Domains, "\x00"))
+				above.WriteString("\x01")
+				sets[routeSet(profile.ID, index)] = above.String()
 			}
 		}
 	}
@@ -172,9 +196,12 @@ func keptAnswers(answers map[routingDNSAnswer]time.Time, oldDomains, newDomains 
 		if left < time.Second || !ok || oldDomains[answer.set] != domains || !known || !profileHasSet(profile, answer.set) {
 			continue
 		}
-		kept[answer] = until
+		// The kernel gets whole seconds: the cache must not outlive the
+		// element, or a new reply in the gap would not add it again.
+		seconds := int(left / time.Second)
+		kept[answer] = now.Add(time.Duration(seconds) * time.Second)
 		fmt.Fprintf(&elements, "add element ip %s %s { %s . %s timeout %ds }\n",
-			nodeRoutingTable, answer.set, answer.client, answer.address, int(left/time.Second))
+			nodeRoutingTable, answer.set, answer.client, answer.address, seconds)
 	}
 	return kept, elements.String()
 }
@@ -304,10 +331,6 @@ func ensureRoutingTableMarks(tables []int) error {
 
 func (r *nodeRoutingRuntime) apply(settings exitSettings, sources map[netip.Addr]string) error {
 	script, profiles, tables := buildNodeRoutes(settings, sources)
-	r.nftMu.Lock()
-	defer r.nftMu.Unlock()
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	for _, exit := range settings.Exits {
 		if slices.Contains(tables, exit.Table) {
 			if err := enableCascadeReturnMark(exit.ID); err != nil {
@@ -315,11 +338,29 @@ func (r *nodeRoutingRuntime) apply(settings exitSettings, sources map[netip.Addr
 			}
 		}
 	}
+	// The usual tick changes nothing: do not queue behind a DNS batch in the
+	// kernel while the caller holds the exit lock that uplink packets need.
+	r.mu.Lock()
 	if r.script == script {
 		r.profiles = profiles
+		r.mu.Unlock()
 		return nil
 	}
-	if len(sources) == 0 && r.script == "" {
+	r.mu.Unlock()
+	// nftMu alone guards the kernel and r.answers against DNS batches; r.mu is
+	// held only for the bookkeeping, so DNS packets on the downlink never wait
+	// for the nft run itself (their wait for nftMu has a deadline).
+	r.nftMu.Lock()
+	defer r.nftMu.Unlock()
+	r.mu.Lock()
+	if r.script == script {
+		r.profiles = profiles
+		r.mu.Unlock()
+		return nil
+	}
+	previous, answers, oldDomains := r.script, r.answers, r.domains
+	r.mu.Unlock()
+	if len(sources) == 0 && previous == "" {
 		if _, err := runCmd("nft", "list", "table", "ip", nodeRoutingTable); err != nil {
 			return nil
 		}
@@ -328,15 +369,23 @@ func (r *nodeRoutingRuntime) apply(settings exitSettings, sources map[netip.Addr
 		return err
 	}
 	domains := routeSetDomains(settings)
-	kept, elements := keptAnswers(r.answers, r.domains, domains, profiles, time.Now())
+	kept, elements := keptAnswers(answers, oldDomains, domains, profiles, time.Now())
 	// One nft transaction: the table is never seen without its learned routes.
 	if err := nftNodeRouting(script + elements); err != nil {
 		return err
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.script = script
 	r.domains = domains
 	r.profiles = profiles
-	r.pending = make(map[routingDNSQuery]time.Time)
+	// Queries already sent stay pending for clients that keep domain rules:
+	// their replies are matched against the new profiles.
+	for query := range r.pending {
+		if _, ok := profiles[query.client]; !ok {
+			delete(r.pending, query)
+		}
+	}
 	r.answers = kept
 	r.watching.Store(len(profiles) != 0)
 	return nil
@@ -384,7 +433,7 @@ func (r *nodeRoutingRuntime) observeDNS(packet []byte, reply bool) {
 			r.mu.Unlock()
 		}
 	}()
-	profile, known := r.profiles[key.client]
+	_, known := r.profiles[key.client]
 	if !known {
 		return
 	}
@@ -406,6 +455,8 @@ func (r *nodeRoutingRuntime) observeDNS(packet []byte, reply bool) {
 		return
 	}
 	delete(r.pending, key)
+	r.mu.Unlock()
+	locked = false
 	var message dnsmessage.Message
 	if message.Unpack(payload) != nil || !message.Response || message.Truncated || message.RCode != dnsmessage.RCodeSuccess ||
 		len(message.Questions) != 1 {
@@ -414,16 +465,51 @@ func (r *nodeRoutingRuntime) observeDNS(packet []byte, reply bool) {
 	host := strings.ToLower(strings.TrimSuffix(message.Questions[0].Name.String(), "."))
 	// The reply reaches the client only after its addresses are in the set (the
 	// caller waits for this call), so the first packets already take the rule's
-	// route. All A records go to nft in one run, without holding r.mu: a CDN
-	// reply with many records used to fork nft once per record under the lock.
+	// route. The batch is built and written under nftMu, so a table rebuild
+	// cannot slip in between; the wait for nftMu and the nft run share one
+	// deadline, since the raw downlink reader waits for both.
+	deadline := now.Add(nftDNSTimeout)
+	if !lockUntil(&r.nftMu, deadline) {
+		return
+	}
+	defer r.nftMu.Unlock()
+	r.mu.Lock()
+	locked = true
+	batch, added := r.dnsBatchLocked(key.client, host, message.Answers, time.Now())
+	r.mu.Unlock()
+	locked = false
+	if len(added) == 0 {
+		return
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	err := nftNodeRoutingContext(ctx, batch)
+	cancel()
+	if err != nil {
+		return
+	}
+	r.mu.Lock()
+	locked = true
+	for key, until := range added {
+		r.answers[key] = until
+	}
+}
+
+// dnsBatchLocked returns the nft elements for a reply's A records in the set of
+// the client's first rule matching host. Call with r.mu held.
+func (r *nodeRoutingRuntime) dnsBatchLocked(client netip.Addr, host string, answers []dnsmessage.Resource,
+	now time.Time) (string, map[routingDNSAnswer]time.Time) {
 	var batch strings.Builder
 	added := make(map[routingDNSAnswer]time.Time)
+	profile, known := r.profiles[client]
+	if !known {
+		return "", nil
+	}
 	for index, rule := range profile.Rules {
 		if !slices.ContainsFunc(rule.Domains, func(pattern string) bool { return matchesRoutingDomain(pattern, host) }) {
 			continue
 		}
 		set := routeSet(profile.ID, index)
-		for _, answer := range message.Answers {
+		for _, answer := range answers {
 			record, ok := answer.Body.(*dnsmessage.AResource)
 			if !ok {
 				continue
@@ -432,7 +518,7 @@ func (r *nodeRoutingRuntime) observeDNS(packet []byte, reply bool) {
 			if !rawPublicDestination(address) {
 				continue
 			}
-			key := routingDNSAnswer{key.client, address, set}
+			key := routingDNSAnswer{client, address, set}
 			if r.answers[key].After(now) {
 				continue
 			}
@@ -456,30 +542,5 @@ func (r *nodeRoutingRuntime) observeDNS(packet []byte, reply bool) {
 		}
 		break // The first matching domain rule has priority over the rules below it.
 	}
-	if len(added) == 0 {
-		return
-	}
-	script := r.script
-	r.mu.Unlock()
-	locked = false
-	r.nftMu.Lock()
-	defer r.nftMu.Unlock()
-	r.mu.Lock()
-	locked = true
-	if r.script != script {
-		return // apply() rebuilt the table meanwhile: the sets may differ now.
-	}
-	r.mu.Unlock()
-	locked = false
-	ctx, cancel := context.WithTimeout(context.Background(), nftDNSTimeout)
-	err := nftNodeRoutingContext(ctx, batch.String())
-	cancel()
-	if err != nil {
-		return
-	}
-	r.mu.Lock()
-	locked = true
-	for key, until := range added {
-		r.answers[key] = until
-	}
+	return batch.String(), added
 }
