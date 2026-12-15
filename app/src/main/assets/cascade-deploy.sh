@@ -94,6 +94,7 @@ if [[ -f $unit ]]; then
     if [[ -f $dropin ]]; then cp -a -- "$dropin" "$backup/dropin"; fi
     trap '
         status=$?
+        trap "" TERM INT HUP # откат не прерывается повторной отменой
         if (( !committed )); then
             systemctl stop "$service" || true
             if cp -a --remove-destination -- "$backup/state/." "$dir/" &&

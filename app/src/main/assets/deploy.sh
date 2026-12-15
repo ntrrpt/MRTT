@@ -378,6 +378,7 @@ delete_marked_rules_everywhere() {
 }
 
 fw_cleanup_mrtt_rules() {
+    local table tables listed
     delete_marked_rules_everywhere "$IPT_COMMENT" MRTT_RAW_MANAGED "$IPT_MIRROR_COMMENT" || return 1
     if command -v nft >/dev/null 2>&1; then
         nft delete table ip mrtt 2>/dev/null || true
@@ -385,6 +386,23 @@ fw_cleanup_mrtt_rules() {
         nft delete table inet mrtt_mangle 2>/dev/null || true
         nft delete table ip mrttraw 2>/dev/null || true
         nft delete table inet mrttraw_mangle 2>/dev/null || true
+    fi
+    # Контрольное чтение: удаление выше молча пропускает несуществующие
+    # цепочки и таблицы, а с ними и настоящий отказ чтения или удаления.
+    if command -v iptables >/dev/null 2>&1; then
+        for table in filter nat mangle; do
+            listed=$(iptables -w -t "$table" -S 2>/dev/null) || return 1
+            if grep -Eq -- "--comment \"?($IPT_COMMENT|MRTT_RAW_MANAGED|$IPT_MIRROR_COMMENT)\"?( |\$)" <<<"$listed"; then
+                return 1
+            fi
+        done
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        # Без nf_tables в ядре список не читается — таких таблиц тогда нет.
+        tables=$(nft list tables 2>/dev/null) || tables=""
+        if grep -Eqx 'table (ip mrtt|inet mrtt|inet mrtt_mangle|ip mrttraw|inet mrttraw_mangle)' <<<"$tables"; then
+            return 1
+        fi
     fi
 }
 
@@ -708,6 +726,13 @@ finish_install() {
     fi
     if [ "$restore_failed" = 0 ] && [ "$status" -ne 0 ] && [ -n "$legacy_backup" ]; then
         rmdir -- "$legacy_backup" 2>/dev/null || true
+    fi
+    # Промежуточный тег сборки этой установки: после переключения он лишний,
+    # при сбое — мусор на диске. Снимается только сам тег: образ, на который
+    # указывает и рабочий тег, остаётся.
+    if [ "$USE_DOCKER" = 1 ] && command -v docker >/dev/null 2>&1 &&
+       timeout 10 docker image inspect "$DOCKER_IMAGE-next" >/dev/null 2>&1; then
+        timeout 30 docker rmi "$DOCKER_IMAGE-next" >/dev/null 2>&1 || true
     fi
     rm -f -- "$UPLOAD_DIR/mrtt-admin.token" "$UPLOAD_DIR/mrtt-main.password"
     exit "$status"

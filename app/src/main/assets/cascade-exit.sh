@@ -191,6 +191,7 @@ if [[ -f $unit_path ]]; then
     cp -a -- "$unit_path" "$backup/unit"
     trap '
         status=$?
+        trap "" TERM INT HUP # откат не прерывается повторной отменой
         if (( !committed )); then
             revoke_warp "$staging/warp-registration.json"
             systemctl stop "$unit" || true
@@ -223,6 +224,7 @@ fi
 if [[ -z $backup ]]; then
     trap '
         status=$?
+        trap "" TERM INT HUP # откат не прерывается повторной отменой
         if (( !committed )); then
             revoke_warp "$staging/warp-registration.json"
             remove_exit "$table"
