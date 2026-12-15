@@ -206,6 +206,12 @@ func (b *turnBinding) requestCallCredentials(ctx context.Context, fresh bool, sl
 	report.CallSession = b.callSession
 	resp, err := b.request(ctx, report)
 	if err != nil {
+		var startErr *mdttStartError
+		if errors.As(err, &startErr) {
+			// Причина (MDTT не поднялся: домен/NS, DNS-серверы) видна в логе,
+			// а не только общая фраза про TLS.
+			return "", "", nil, fmt.Errorf("сервер не выдал TURN: туннель MDTT не поднялся (%v)", startErr.err)
+		}
 		if b.dns != nil {
 			return "", "", nil, errors.New("сервер не выдал TURN через MDTT или не прошёл проверку TLS")
 		}
@@ -309,7 +315,7 @@ func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest)
 	if b.dns != nil {
 		viaDNS, err := b.dns.start(ctx)
 		if err != nil {
-			return nil, err
+			return nil, &mdttStartError{err}
 		}
 		endpoint = viaDNS
 	}
@@ -323,6 +329,12 @@ func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest)
 	req.Header.Set("Content-Type", "application/json")
 	return b.client.Do(req)
 }
+
+// mdttStartError — запрос не ушёл: не поднялся сам DNS-туннель.
+type mdttStartError struct{ err error }
+
+func (e *mdttStartError) Error() string { return "MDTT: " + e.err.Error() }
+func (e *mdttStartError) Unwrap() error { return e.err }
 
 func vkBindingRefusal(stage string) error {
 	switch stage {
