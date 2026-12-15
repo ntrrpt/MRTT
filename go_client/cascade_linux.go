@@ -37,9 +37,10 @@ func runCascade(ctx context.Context, iface, hook, endpoint, deviceID, passwordFi
 	if password == "" || len(password) > 256 || strings.ContainsAny(password, "|\r\n") {
 		return errors.New("invalid cascade password")
 	}
-	peer, err := net.ResolveUDPAddr("udp4", endpoint)
+	// cascade-deploy.sh accepts [IPv6]:port too; the exit listens on both stacks.
+	peer, err := net.ResolveUDPAddr("udp", endpoint)
 	if err != nil || peer.IP == nil || peer.Port == 0 {
-		return errors.New("cascade requires an IPv4 exit address and UDP port")
+		return errors.New("cascade requires an exit address and UDP port")
 	}
 	key, err := deriveWrapKey(password)
 	if err != nil {
@@ -53,7 +54,7 @@ func runCascade(ctx context.Context, iface, hook, endpoint, deviceID, passwordFi
 	if err != nil {
 		return err
 	}
-	socket, err := net.DialUDP("udp4", nil, peer)
+	socket, err := net.DialUDP("udp", nil, peer)
 	if err != nil {
 		return err
 	}
@@ -72,7 +73,9 @@ func runCascade(ctx context.Context, iface, hook, endpoint, deviceID, passwordFi
 	if err != nil || !ip.Is4() || mtu < 576 || mtu > 1500 {
 		return errors.New("invalid raw-IP exit configuration")
 	}
-	defer conn.Write([]byte("DISCONNECT_RAW:"))
+	// The exit matches the full DISCONNECT_RAW:<device> message; a bare prefix
+	// was ignored and the old session stayed until the idle timeout.
+	defer conn.Write([]byte("DISCONNECT_RAW:" + deviceID))
 
 	tun, err := openCascadeTUN(iface)
 	if err != nil {

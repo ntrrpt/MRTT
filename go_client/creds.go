@@ -828,7 +828,10 @@ func goDNSServersForArg(arg string) []string {
 			if part == "" {
 				continue
 			}
-			if !strings.Contains(part, ":") {
+			// IPv6 без порта (2001:db8::1 или [2001:db8::1]) тоже содержит «:».
+			if ip := net.ParseIP(strings.Trim(part, "[]")); ip != nil {
+				part = net.JoinHostPort(ip.String(), "53")
+			} else if !strings.Contains(part, ":") {
 				part += ":53"
 			}
 			out = append(out, part)

@@ -285,9 +285,7 @@ func WorkerGroup(
 			u, p, urls, refreshErr = GetCreds(ctx, hash, credStreamID)
 		}
 		if refreshErr != nil {
-			if reason != "TURN quota" {
-				log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
-			}
+			log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
 			return false
 		}
 
@@ -482,9 +480,11 @@ func WorkerGroup(
 						}
 						stats.logWorkerLimit(true)
 						if quotaCredsRefreshDue(quotaStreak, quotaRefreshMode(), int(stats.ActiveConnections.Load()),
-							int(quotaStuck.Load()), len(workerIDs), time.Since(time.Unix(lastQuotaRefresh.Load(), 0))) {
+							int(quotaStuck.Load()), len(workerIDs), time.Since(time.Unix(lastQuotaRefresh.Load(), 0))) &&
+							refreshCreds("TURN quota") {
+							// Пауза 2 минуты — только после удачного обновления: неудачное
+							// (сеть, сервер привязки) повторится на следующем отказе по квоте.
 							lastQuotaRefresh.Store(time.Now().Unix())
-							refreshCreds("TURN quota")
 						}
 					} else if errors.Is(sessErr, errRawWorkerLimit) {
 						stats.logWorkerLimit(false)
