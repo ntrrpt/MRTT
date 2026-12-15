@@ -99,6 +99,36 @@ var credsInFlight atomic.Int32
 // успех одной группы оставлял клиента с одной группой из нескольких.
 var credsGaveUp atomic.Bool
 
+// credsCoordMu связывает проверку общего решения с учётом нового запроса и
+// само решение: иначе группа, прочитавшая «не сдались», могла начать запрос
+// уже после того, как другая сдалась, увидев ноль запросов в полёте.
+var credsCoordMu sync.Mutex
+
+var errCredsGaveUp = errors.New("группы TURN уже сдались")
+
+// credsBeginRequest учитывает запрос кредов, если группы ещё не сдались.
+func credsBeginRequest() bool {
+	credsCoordMu.Lock()
+	defer credsCoordMu.Unlock()
+	if credsGaveUp.Load() {
+		return false
+	}
+	credsInFlight.Add(1)
+	return true
+}
+
+// credsDecideGiveUp принимает общее решение сдаться под тем же замком.
+func credsDecideGiveUp() bool {
+	credsCoordMu.Lock()
+	defer credsCoordMu.Unlock()
+	if credsGaveUp.Load() || groupCredsGiveUp(credsGroupsExhausted.Load(), credsGroupsTotal.Load(),
+		credsInFlight.Load(), time.Since(time.UnixMilli(credsStartedAt.Load()))) {
+		credsGaveUp.Store(true)
+		return true
+	}
+	return false
+}
+
 // groupCredsGiveUp — сдаться ли группе: все группы исчерпали стартовые
 // попытки, ни одна не ждёт ответа провайдера и общий срок старта вышел.
 func groupCredsGiveUp(exhausted, total, inFlight int32, sinceStart time.Duration) bool {
@@ -248,7 +278,9 @@ func WorkerGroup(
 	credStreamID := groupID * 100
 	exhausted := false
 	getGroupCreds := func() (string, string, []string, error) {
-		credsInFlight.Add(1)
+		if !credsBeginRequest() {
+			return "", "", nil, errCredsGaveUp
+		}
 		defer credsInFlight.Add(-1)
 		var (
 			user, pass string
@@ -271,7 +303,7 @@ func WorkerGroup(
 	user, pass, turnURLs, err := getGroupCreds()
 	busyAttempt, failures := 0, 0
 	for err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || errors.Is(err, errCredsGaveUp) {
 			return
 		}
 		var delay time.Duration
@@ -293,9 +325,7 @@ func WorkerGroup(
 					exhausted = true
 					credsGroupsExhausted.Add(1)
 				}
-				if credsGaveUp.Load() || groupCredsGiveUp(credsGroupsExhausted.Load(), credsGroupsTotal.Load(),
-					credsInFlight.Load(), time.Since(time.UnixMilli(credsStartedAt.Load()))) {
-					credsGaveUp.Store(true)
+				if credsDecideGiveUp() {
 					return
 				}
 			}

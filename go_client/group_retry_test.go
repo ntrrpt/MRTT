@@ -133,3 +133,37 @@ func TestGroupCredsGiveUpOnlyWhenAllGroupsExhausted(t *testing.T) {
 		}
 	}
 }
+
+// A request counted before the decision blocks the give-up, and after the
+// decision no group can start a new request.
+func TestCredsCoordinatorOrdersRequestAndGiveUp(t *testing.T) {
+	saved := [4]int64{int64(credsGroupsTotal.Load()), int64(credsGroupsExhausted.Load()),
+		int64(credsInFlight.Load()), credsStartedAt.Load()}
+	savedGaveUp := credsGaveUp.Load()
+	defer func() {
+		credsGroupsTotal.Store(int32(saved[0]))
+		credsGroupsExhausted.Store(int32(saved[1]))
+		credsInFlight.Store(int32(saved[2]))
+		credsStartedAt.Store(saved[3])
+		credsGaveUp.Store(savedGaveUp)
+	}()
+	credsGaveUp.Store(false)
+	credsInFlight.Store(0)
+	credsGroupsTotal.Store(2)
+	credsGroupsExhausted.Store(2)
+	credsStartedAt.Store(time.Now().Add(-time.Minute).UnixMilli())
+
+	if !credsBeginRequest() {
+		t.Fatal("request refused before any decision")
+	}
+	if credsDecideGiveUp() {
+		t.Fatal("gave up while a request was in flight")
+	}
+	credsInFlight.Add(-1)
+	if !credsDecideGiveUp() {
+		t.Fatal("did not give up with all groups exhausted and none in flight")
+	}
+	if credsBeginRequest() {
+		t.Fatal("request started after the shared decision")
+	}
+}
