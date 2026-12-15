@@ -103,5 +103,10 @@ func answerKeepalive(conn net.Conn, n int) {
 	if n < 2 {
 		return
 	}
+	// Свой срок записи: поток downlink ставит «+5 с» перед каждым пакетом, и
+	// этот срок остаётся на соединении. Pion udp.Conn отклоняет любую запись
+	// после истёкшего срока, поэтому на простаивающем туннеле ответы молча не
+	// уходили, и клиент через 15 с тишины снимал живой поток.
+	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	_, _ = conn.Write(keepalivePong)
 }

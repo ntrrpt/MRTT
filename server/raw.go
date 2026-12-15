@@ -322,7 +322,13 @@ func (r *rawRouter) downlinkLoop() {
 			}
 			continue
 		}
-		nodeRoutes.observeDNS(pkt, true)
+		// Ответ DNS для домена из правил, адреса которого не попали в nft
+		// (таблица занята дольше срока или nft отказал), не доставляем:
+		// иначе первые соединения ушли бы мимо маршрута правила. Резолвер
+		// клиента повторит запрос.
+		if !nodeRoutes.observeDNS(pkt, true) {
+			continue
+		}
 		if atomic.CompareAndSwapUint32(&r.firstDownlink, 0, 1) {
 			log.Printf("[RAW] Первый downlink-пакет доставлен клиенту %s (%d байт)", dst, len(pkt))
 		}
@@ -693,7 +699,9 @@ func handleConnRaw(ctx context.Context, clientConn net.Conn, router *rawRouter) 
 			if err := writeClientConfig(clientConn, rawConfig); err != nil {
 				return
 			}
-			_ = clientConn.SetWriteDeadline(time.Time{})
+			// Срок не снимаем: каждая запись на этом соединении (downlink,
+			// ответ keepalive) ставит свой, а снятие отменяло бы срок уже
+			// идущей записи потока downlink.
 			continue
 		}
 		if string((*b)[:nn]) == "DISCONNECT_RAW:"+wireDeviceID {
