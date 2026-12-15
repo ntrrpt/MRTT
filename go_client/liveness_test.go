@@ -119,9 +119,9 @@ func TestLivenessScreenOnDeadFlowDroppedFast(t *testing.T) {
 	s.run(40*time.Second, true, false) // во сне ответы перестали приходить (< 60 с — ещё жив)
 	on := s.now.Sub(s.t0)
 	dead := s.run(30*time.Second, false, false)
-	// Первый тик (+1 с) + окно на ответ (5 с) + тик, на котором оно вышло.
-	if dead == 0 || dead-on > 7*time.Second {
-		t.Fatalf("dead flow after screen on dropped at +%v, want ≤ 7 s", dead-on)
+	// Первый тик (+1 с) + окно на ответ (10 с) + тик, на котором оно вышло.
+	if dead == 0 || dead-on > 12*time.Second {
+		t.Fatalf("dead flow after screen on dropped at +%v, want ≤ 12 s", dead-on)
 	}
 }
 
@@ -146,8 +146,8 @@ func TestLivenessFreezeDeadFlowDroppedFast(t *testing.T) {
 		s.freeze(10 * time.Minute)
 		thaw := s.now.Sub(s.t0)
 		dead := s.run(time.Minute, sleeping, false)
-		if dead == 0 || dead-thaw > 7*time.Second {
-			t.Fatalf("sleeping=%v: flow dead during freeze dropped at +%v, want ≤ 7 s", sleeping, dead-thaw)
+		if dead == 0 || dead-thaw > 12*time.Second {
+			t.Fatalf("sleeping=%v: flow dead during freeze dropped at +%v, want ≤ 12 s", sleeping, dead-thaw)
 		}
 	}
 }
@@ -185,5 +185,37 @@ func TestLivenessGraceNeverShortensWindow(t *testing.T) {
 	l.grace(t0.Add(time.Second), livenessTimeout)
 	if got := l.lastRx.Load(); got != t0.UnixMilli() {
 		t.Fatalf("grace moved a fresh lastRx backwards: %d", got)
+	}
+}
+
+// После пробуждения радио поднимается не сразу: первые keepalive теряются.
+// Раньше был один keepalive и 5 с на ответ — живой поток снимался, а все
+// потоки разом упирались в квоту TURN. Теперь в окне 10 с пробы каждые 2 с.
+func TestLivenessWakeToleratesLostFirstProbes(t *testing.T) {
+	for _, sleeping := range []bool{false, true} {
+		s := newSim(t)
+		s.run(10*time.Second, sleeping, true)
+		s.freeze(3 * time.Minute)
+		thaw := s.now.Sub(s.t0)
+		// Первые 5 с после пробуждения ответы не доходят (сеть поднимается).
+		if dead := s.run(5*time.Second, sleeping, false); dead != 0 {
+			t.Fatalf("sleeping=%v: flow died %v after wake while radio was coming up", sleeping, dead-thaw)
+		}
+		if got := s.keepalivesBetween(thaw, thaw+5*time.Second); got < 3 {
+			t.Fatalf("sleeping=%v: %d keepalives in the first 5 s after wake, want ≥ 3", sleeping, got)
+		}
+		if dead := s.run(time.Minute, sleeping, true); dead != 0 {
+			t.Fatalf("sleeping=%v: flow died at %v though the server answered", sleeping, dead)
+		}
+		// После ответа — обычный ритм, а не пробы каждые 2 с.
+		from := s.now.Sub(s.t0)
+		s.run(30*time.Second, sleeping, true)
+		max := 7
+		if sleeping {
+			max = 2
+		}
+		if got := s.keepalivesBetween(from, from+30*time.Second); got > max {
+			t.Fatalf("sleeping=%v: %d keepalives in 30 s after recovery, want ≤ %d", sleeping, got, max)
+		}
 	}
 }

@@ -37,8 +37,15 @@ const (
 	keepaliveIntervalSleep = 20 * time.Second
 	livenessTimeoutSleep   = 60 * time.Second
 
-	// livenessWakeWindow — сколько ждать ответа после пробуждения.
-	livenessWakeWindow = 5 * time.Second
+	// livenessWakeWindow — сколько ждать ответа после пробуждения. Было 5 с
+	// и один keepalive: после сна радио поднимается секунды, один потерянный
+	// UDP-пакет снимал живой поток, а массовое переподключение всех потоков
+	// упиралось в квоту TURN (486) — старые allocation ещё висят у VK.
+	livenessWakeWindow = 10 * time.Second
+
+	// livenessWakeProbe — keepalive в окне пробуждения: часто, чтобы один
+	// потерянный пакет не решал судьбу потока.
+	livenessWakeProbe = 2 * time.Second
 
 	// livenessFreezeGap — если между двумя тиками прошло больше, процесс
 	// был заморожен (сон телефона, Doze, заморозка фоновых приложений).
@@ -104,6 +111,7 @@ type livenessPlanner struct {
 	l             *sessionLiveness
 	lastTick      time.Time
 	nextKeepalive time.Time
+	wakeUntil     time.Time // до какого момента идёт окно проверки после пробуждения
 	wasSleeping   bool
 }
 
@@ -138,6 +146,7 @@ func (p *livenessPlanner) step(now time.Time, sleeping bool) livenessStep {
 		// это не смерть потока. Проверяем сразу и коротко.
 		p.l.grace(now, timeout)
 		p.nextKeepalive = now
+		p.wakeUntil = now.Add(livenessWakeWindow)
 		st.woke = true
 	}
 
@@ -147,6 +156,11 @@ func (p *livenessPlanner) step(now time.Time, sleeping bool) livenessStep {
 	}
 	if !now.Before(p.nextKeepalive) {
 		st.sendKeepalive = true
+		if now.Before(p.wakeUntil) && p.l.lastRx.Load() < p.wakeUntil.Add(-livenessWakeWindow).UnixMilli() {
+			// Окно пробуждения, а ответа с момента пробуждения ещё не было —
+			// пробуем чаще.
+			interval = livenessWakeProbe
+		}
 		p.nextKeepalive = now.Add(interval)
 	}
 	return st

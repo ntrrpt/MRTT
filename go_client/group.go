@@ -69,6 +69,86 @@ func workerRetryDelay(attempt int) time.Duration {
 	return d + time.Duration(rand.Intn(500))*time.Millisecond
 }
 
+// groupCredsRetryAllowed — повторять ли запрос кредов группы. Пока ни одна
+// группа не получила креды (первый запуск), даём 3 попытки, чтобы неверная
+// привязка или мёртвый сервер давали ошибку, а не вечное ожидание. Если
+// туннель уже работал, группа пробует, пока её не остановят.
+func groupCredsRetryAllowed(failures int, anyGroupReady bool) bool {
+	return anyGroupReady || failures < 3
+}
+
+// groupCredsRetryDelay — 2 → 4 → 8 → 16 → 30 с плюс разброс.
+func groupCredsRetryDelay(failures int) time.Duration {
+	return quotaRetryDelay(failures)
+}
+
+// isSlowTurnRetry — временные отказы TURN/VK, после которых стоит подождать
+// подольше, но не бросать поток.
+func isSlowTurnRetry(errLower string) bool {
+	return strings.Contains(errLower, "error 29") || strings.Contains(errLower, "cannot create socket")
+}
+
+// slowTurnRetryDelay — 5 → 10 → 20 → 40 → 60 с плюс разброс.
+func slowTurnRetryDelay(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	d := 5 * time.Second
+	for i := 1; i < attempt && d < 60*time.Second; i++ {
+		d *= 2
+	}
+	if d > 60*time.Second {
+		d = 60 * time.Second
+	}
+	return d + time.Duration(rand.Intn(1000))*time.Millisecond
+}
+
+// Режимы, по которым решается обновление кредов при квоте TURN.
+const (
+	quotaModeHash       = iota // хеш звонка: креды дешёвые
+	quotaModeAccount           // свой аккаунт VK/MAX: креды выдаёт приложение
+	quotaModeVKBinding         // серверная привязка VK
+	quotaModeMAXBinding        // серверная привязка MAX: квоту делит сервер
+)
+
+func quotaRefreshMode() int {
+	switch {
+	case activeTurnBinding != nil && activeTurnBinding.provider == "max":
+		return quotaModeMAXBinding
+	case activeTurnBinding != nil:
+		return quotaModeVKBinding
+	case getVkAuthMode() == "account":
+		return quotaModeAccount
+	default:
+		return quotaModeHash
+	}
+}
+
+// quotaCredsRefreshDue — брать ли свежие креды после «Allocation Quota
+// Reached» (486). Квота TURN считается по имени пользователя, а allocation
+// потоков, умерших без связи (сон, смена сети), висят у VK до истечения
+// срока — до 10 минут. Раньше в режиме аккаунта креды не обновлялись вовсе,
+// а с серверной привязкой — только когда не осталось ни одного живого
+// потока, и туннель надолго оставался на 1-2 потоках («Лимит TURN. Сейчас
+// активно 2»). Теперь, если квота держится у половины потоков группы и
+// больше, креды обновляются (в режиме аккаунта и привязки VK — не чаще
+// раза в 2 минуты: это новый вход в звонок). active — живые потоки всего
+// клиента, stuck — потоки этой группы, упёршиеся в квоту.
+func quotaCredsRefreshDue(streak, mode, active, stuck, groupWorkers int, sinceLast time.Duration) bool {
+	switch mode {
+	case quotaModeHash:
+		return streak >= 2
+	case quotaModeMAXBinding:
+		// MAX делит квоту между устройствами на сервере (fair_workers).
+		return streak >= 2 && active == 0
+	default:
+		if active == 0 {
+			return streak >= 2
+		}
+		return streak >= 3 && stuck*2 >= max(1, groupWorkers) && sinceLast >= 2*time.Minute
+	}
+}
+
 // WorkerGroup:
 // Запускает 9 потоков с одними кредами. Ротации нет — работает до смерти воркеров.
 func WorkerGroup(
@@ -134,25 +214,42 @@ func WorkerGroup(
 		return GetCreds(ctx, hash, credStreamID)
 	}
 	user, pass, turnURLs, err := getGroupCreds()
-	for attempt := 1; errors.Is(err, errBindingBusy); attempt++ {
-		if attempt == 1 {
-			log.Printf("[ГРУППА #%d] Выдача TURN временно занята, ждём свободного слота", groupID)
+	busyAttempt, failures := 0, 0
+	for err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		var delay time.Duration
+		if errors.Is(err, errBindingBusy) {
+			busyAttempt++
+			if busyAttempt == 1 {
+				log.Printf("[ГРУППА #%d] Выдача TURN временно занята, ждём свободного слота", groupID)
+			}
+			delay = workerRetryDelay(busyAttempt)
+		} else {
+			failures++
+			log.Printf("[ГРУППА #%d] Ошибка кредов: %v", groupID, err)
+			markDiagCredsFailed()
+			// Раньше группа после первой же ошибки кредов завершалась навсегда:
+			// если другие группы поднялись, её потоки так и не появлялись, а
+			// сбой на старте (сеть после сна, MDTT, занятый VPS) гасил туннель.
+			if !groupCredsRetryAllowed(failures, diagCredsReadyAt.Load() != 0) {
+				return
+			}
+			delay = groupCredsRetryDelay(failures)
+			log.Printf("[ГРУППА #%d] Повтор запроса кредов через %d с", groupID, int(delay.Seconds()))
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(workerRetryDelay(attempt)):
-			user, pass, turnURLs, err = getGroupCreds()
+		case <-time.After(delay):
 		}
+		for atomic.LoadInt32(pauseFlag) != 0 && ctx.Err() == nil {
+			time.Sleep(time.Second)
+		}
+		user, pass, turnURLs, err = getGroupCreds()
 	}
-	var creds *Credentials
-	if err == nil {
-		creds = &Credentials{User: user, Pass: pass, TurnURLs: turnURLs, CacheStreamID: credStreamID}
-	} else {
-		log.Printf("[ГРУППА #%d] Ошибка кредов: %v", groupID, err)
-		markDiagCredsFailed()
-		return
-	}
+	creds := &Credentials{User: user, Pass: pass, TurnURLs: turnURLs, CacheStreamID: credStreamID}
 
 	log.Printf("[ГРУППА #%d] Креды OK, TURN: %v, %d воркеров", groupID, creds.TurnURLs, len(workerIDs))
 	markDiagCredsReady()
@@ -162,6 +259,8 @@ func WorkerGroup(
 	var credsMu sync.RWMutex
 	var refreshMu sync.Mutex
 	var lastCredRefresh atomic.Int64
+	var lastQuotaRefresh atomic.Int64
+	var quotaStuck atomic.Int32 // потоки группы, у которых сейчас серия отказов по квоте
 
 	refreshCreds := func(reason string) bool {
 		refreshMu.Lock()
@@ -320,6 +419,7 @@ func WorkerGroup(
 
 				quotaRetry := false
 				fastRetry := false
+				slowRetry := false
 				if onConfigDone != nil {
 					onConfigDone(configDelivered)
 				}
@@ -377,10 +477,13 @@ func WorkerGroup(
 							activeTurnBinding.workers.quota.Store(true)
 						}
 						quotaStreak++
+						if quotaStreak == 1 {
+							quotaStuck.Add(1)
+						}
 						stats.logWorkerLimit(true)
-						// A quota refusal alone doesn't invalidate a live binding.
-						if quotaStreak >= 2 && (activeTurnBinding == nil && getVkAuthMode() != "account" ||
-							activeTurnBinding != nil && stats.ActiveConnections.Load() == 0) {
+						if quotaCredsRefreshDue(quotaStreak, quotaRefreshMode(), int(stats.ActiveConnections.Load()),
+							int(quotaStuck.Load()), len(workerIDs), time.Since(time.Unix(lastQuotaRefresh.Load(), 0))) {
+							lastQuotaRefresh.Store(time.Now().Unix())
 							refreshCreds("TURN quota")
 						}
 					} else if errors.Is(sessErr, errRawWorkerLimit) {
@@ -395,13 +498,15 @@ func WorkerGroup(
 						log.Printf("[ВОРКЕР #%d] Ошибка (попытка %d): %s", wid, attempt, errStr)
 					}
 
-					// Если ошибка STUN (credentials invalid), воркер не сможет переподключиться. Завершаем.
-					isStunDeath := strings.Contains(errStrLower, "error 29") ||
-						strings.Contains(errStrLower, "cannot create socket")
-
-					if isStunDeath {
-						log.Printf("[ВОРКЕР #%d] Невосстановимая TURN/STUN ошибка, завершение: %s", wid, errStr)
-						return
+					// «error 29» (лимит запросов VK) и «cannot create socket» (TURN
+					// 508: у relay кончились порты) — временные. Раньше поток на
+					// них завершался навсегда и не возвращался до переподключения
+					// всего туннеля; теперь ждёт подольше и пробует снова.
+					if isSlowTurnRetry(errStrLower) {
+						slowRetry = true
+						if strings.Contains(errStrLower, "cannot create socket") {
+							refreshCreds("TURN cannot create socket")
+						}
 					}
 				}
 
@@ -413,12 +518,15 @@ func WorkerGroup(
 				if time.Since(sessStarted) > 60*time.Second {
 					attempt = 1
 				}
-				if !quotaRetry {
+				if !quotaRetry && quotaStreak > 0 {
 					quotaStreak = 0
+					quotaStuck.Add(-1)
 				}
 				retryDelay := workerRetryDelay(attempt)
 				if quotaRetry {
 					retryDelay = quotaRetryDelay(quotaStreak)
+				} else if slowRetry {
+					retryDelay = slowTurnRetryDelay(attempt)
 				} else if fastRetry {
 					retryDelay = time.Duration(1+rand.Intn(3)) * time.Second
 				}
