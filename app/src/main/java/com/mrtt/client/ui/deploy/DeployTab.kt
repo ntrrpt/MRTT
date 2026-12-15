@@ -575,6 +575,10 @@ private suspend fun performDeploy(
             .orEmpty()
 
         val dnsError = Regex("""MRTT_DNS_ERROR\|(.{1,200})""").find(output)?.groupValues?.get(1).orEmpty()
+        // Первая установка не удалась, и скрипт не смог убрать её остатки.
+        if (output.lines().any { it.trim() == "MRTT_DEPLOY_CLEANUP_FAILED" }) {
+            TunnelManager.addDeployErrorLog("Частичную установку MRTT убрать не удалось: проверьте службы mrtt и mdtt на VPS")
+        }
         if (output.contains("MRTT_DEPLOY_OK") && certPin.isNotBlank()) {
             status = "success"
             TunnelManager.addDeploySuccessLog("Деплой успешно завершен. Сервис активен.")

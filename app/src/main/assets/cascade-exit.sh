@@ -281,7 +281,8 @@ if [[ $action == install-xray ]]; then
     cat > "$dir/xray-up" <<UPXRAY
 #!/bin/sh
 set -e
-for _ in \$(seq 1 50); do
+# До 15 с: на нагруженном VPS Xray поднимает TUN дольше 5 с.
+for _ in \$(seq 1 150); do
     if ip link show dev $iface >/dev/null 2>&1; then
         ip link set dev $iface up
         sysctl -qw net.ipv4.conf.$iface.rp_filter=2 net.ipv4.conf.$iface.src_valid_mark=1

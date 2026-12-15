@@ -70,10 +70,24 @@ test -x "$staging/route"
 backup=""
 previous_active=0
 previous_enabled=0
+previous_route=0
 committed=0
+# Готовность выхода — тот же критерий, что у установки: служба и маршрут.
+cascade_route_ready() {
+    local _
+    for _ in {1..25}; do
+        if systemctl is-active --quiet "$service" &&
+           ip -4 route show table 56010 | grep -q 'default dev mrttexit0'; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
 if [[ -f $unit ]]; then
     backup=$(mktemp -d /etc/.mrtt-cascade-rollback.XXXXXXXX)
     if systemctl is-active --quiet "$service"; then previous_active=1; fi
+    if ip -4 route show table 56010 2>/dev/null | grep -q 'default dev mrttexit0'; then previous_route=1; fi
     if systemctl is-enabled --quiet "$service"; then previous_enabled=1; fi
     cp -a -- "$dir" "$backup/state"
     cp -a -- "$unit" "$backup/unit"
@@ -91,7 +105,10 @@ if [[ -f $unit ]]; then
                  fi; } &&
                systemctl daemon-reload &&
                { (( previous_enabled )) || systemctl disable "$service"; } &&
-               { (( !previous_active )) || systemctl start "$service"; }; then
+               { (( !previous_active )) || systemctl start "$service"; } &&
+               # Прежний выход работал: откат удался, только когда он снова
+               # поднял маршрут, а не когда systemd принял запуск.
+               { (( !previous_route )) || cascade_route_ready; }; then
                 echo "Предыдущая конфигурация каскада восстановлена" >&2
             else
                 echo "Не удалось восстановить каскад. Резервная копия: $backup" >&2

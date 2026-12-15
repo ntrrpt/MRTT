@@ -102,7 +102,8 @@ internal fun ServerCascadeDialog(entry: ManagedServer, servers: List<ManagedServ
                                 secret.fill(0)
                             }
                             try {
-                                ssh.runRoot("$command install '$stage' '$peer' '$device'", errorMessage = { output ->
+                                // До 25 с ждём новый выход и столько же — восстановления прежнего.
+                                ssh.runRoot("$command install '$stage' '$peer' '$device'", timeoutMs = 120_000, errorMessage = { output ->
                                     val lines = output.lines().map(String::trim)
                                     when {
                                         "rollback_failed" in lines ->

@@ -534,6 +534,7 @@ upgrade_paths=(
 )
 upgrade_started=0
 fresh_install_started=0
+fresh_ip_forward=""
 legacy10=0
 legacy_backup=""
 legacy_container_running=0
@@ -627,6 +628,8 @@ stage_current_upgrade() {
 finish_install() {
     local status=$? path unit restore_failed=0
     trap - EXIT
+    # Откат не должен прерваться повторной отменой по SSH.
+    trap '' TERM INT HUP
     if [ "$status" -ne 0 ] && [ "$upgrade_started" = 1 ]; then
         log_warn "Восстанавливаю предыдущую установку MRTT"
         systemctl stop mrtt mdtt 2>/dev/null || true
@@ -683,10 +686,22 @@ finish_install() {
         fi
     fi
     if [ "$status" -ne 0 ] && [ "$fresh_install_started" = 1 ]; then
-        # Первая установка без прежней версии: откатывать нечего, но сервис с
-        # ключами, которых приложение не сохранило, работать не должен.
-        log_warn "Установка не завершена — останавливаю MRTT и MDTT"
-        systemctl disable --now mdtt mrtt >/dev/null 2>&1 || true
+        # Первая установка без прежней версии: возвращаем VPS в исходное
+        # состояние. Иначе оставались служба с ключами, которых приложение не
+        # сохранило, правила фаервола и sysctl, а повторная установка считала
+        # эти остатки прежней версией и откатывалась бы к ним.
+        log_warn "Установка не завершена — убираю частично установленный MRTT"
+        if ( do_uninstall ) >>"$LOG_FILE" 2>&1 &&
+           ! systemctl is-active --quiet mrtt && ! systemctl is-active --quiet mdtt &&
+           [ ! -e /etc/systemd/system/mrtt.service ] && [ ! -e /usr/local/bin/mrtt-server ]; then
+            log_info "Частичная установка убрана"
+        else
+            log_error "Частичную установку убрать не удалось: проверьте службы mrtt и mdtt"
+            echo "MRTT_DEPLOY_CLEANUP_FAILED"
+        fi
+        if [ -n "$fresh_ip_forward" ] && [ "$(sysctl -n net.ipv4.ip_forward)" != "$fresh_ip_forward" ]; then
+            sysctl -qw "net.ipv4.ip_forward=$fresh_ip_forward" || true
+        fi
     fi
     if [ "$restore_failed" = 0 ] && [ -n "$upgrade_backup" ]; then
         rm -rf -- "$upgrade_backup"
@@ -1174,6 +1189,11 @@ main() {
     esac
     check_upload_directory
     trap finish_install EXIT
+    # Отмена по SSH (TERM группе процессов): без явного выхода с кодом ловушка
+    # EXIT видела статус 0, и откат обновления не запускался.
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    trap 'exit 129' HUP
     validate_port "MRTT_DTLS_PORT" "$DTLS_PORT"
     validate_port "MRTT_SSH_PORT" "$SSH_PORT"
     validate_port "MRTT_ADMIN_PORT" "$ADMIN_PORT"
@@ -1202,7 +1222,12 @@ main() {
     stage_current_upgrade
     if [ "$USE_DOCKER" = 1 ]; then setup_docker_runtime; fi
 
-    if [ -n "$upgrade_backup" ]; then upgrade_started=1; else fresh_install_started=1; fi
+    if [ -n "$upgrade_backup" ]; then
+        upgrade_started=1
+    else
+        fresh_ip_forward=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || true)
+        fresh_install_started=1
+    fi
     mrtt_cleanup || die "Не удалось подготовить прежнюю установку к обновлению"
     setup_sysctl
     setup_nat_and_firewall
