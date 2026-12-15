@@ -75,7 +75,13 @@ func runCascade(ctx context.Context, iface, hook, endpoint, deviceID, passwordFi
 	}
 	// The exit matches the full DISCONNECT_RAW:<device> message; a bare prefix
 	// was ignored and the old session stayed until the idle timeout.
-	defer conn.Write([]byte("DISCONNECT_RAW:" + deviceID))
+	defer func() {
+		// Twice: a single lost datagram left the exit sharing downlink with a
+		// dead session until it went stale.
+		for range 2 {
+			conn.Write([]byte("DISCONNECT_RAW:" + deviceID))
+		}
+	}()
 
 	tun, err := openCascadeTUN(iface)
 	if err != nil {
@@ -94,11 +100,13 @@ func runCascade(ctx context.Context, iface, hook, endpoint, deviceID, passwordFi
 	fmt.Println("MRTT_CASCADE_READY")
 
 	fail := make(chan error, 2)
-	outgoing := make(chan []byte, 1)
+	// A small queue absorbs bursts while conn.Write is busy; with one slot the
+	// TUN reader stalled on every send.
+	outgoing := make(chan []byte, 64)
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
-		buf := make([]byte, mtu)
+		buf := make([]byte, readBufSize)
 		for {
 			n, err := tun.Read(buf)
 			if err != nil {
@@ -113,7 +121,8 @@ func runCascade(ctx context.Context, iface, hook, endpoint, deviceID, passwordFi
 		}
 	}()
 	go func() {
-		buf := make([]byte, mtu)
+		// Room above the MTU: a larger datagram must not fail the whole session.
+		buf := make([]byte, readBufSize)
 		for {
 			conn.SetReadDeadline(time.Now().Add(4 * keepaliveInterval))
 			n, err := conn.Read(buf)
