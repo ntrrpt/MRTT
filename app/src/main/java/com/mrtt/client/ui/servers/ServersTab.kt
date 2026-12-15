@@ -209,6 +209,9 @@ private fun ServerOverviewHost(
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
     var deleteError by remember { mutableStateOf("") }
+    // Очистка не удалась (VPS уже удалён у хостера или недоступен): даём удалить
+    // запись только из приложения, иначе мёртвый VPS нельзя убрать из списка.
+    var cleanupFailed by remember { mutableStateOf(false) }
     val context = LocalContext.current
     var showRename by remember { mutableStateOf(false) }
     var showInstall by remember { mutableStateOf(false) }
@@ -234,7 +237,7 @@ private fun ServerOverviewHost(
             showActions = showActions,
             onShowActions = { showActions = it },
             onRename = { showRename = true },
-            onDelete = { deleteError = ""; showDeleteConfirm = true },
+            onDelete = { deleteError = ""; cleanupFailed = false; showDeleteConfirm = true },
         )
         if (showInstall) ServerInstallDialog(server) { showInstall = false }
         if (showUninstall) ServerInstallDialog(server, uninstall = true) { showUninstall = false }
@@ -257,6 +260,8 @@ private fun ServerOverviewHost(
                         Text("Каскады с этим VPS будут удалены, а его профили исчезнут из подписок. Связанные правила серверной маршрутизации переключатся на «Напрямую».")
                         if (deleting) LinearProgressIndicator(Modifier.fillMaxWidth())
                         if (deleteError.isNotBlank()) Text(deleteError, color = MaterialTheme.colorScheme.error)
+                        if (cleanupFailed) Text("Можно удалить VPS только из приложения. Каскады и подписки, которые " +
+                            "ссылаются на него на других VPS, тогда останутся — уберите их вручную.")
                     }
                 },
                 confirmButton = {
@@ -265,20 +270,24 @@ private fun ServerOverviewHost(
                         onClick = {
                             deleting = true
                             deleteError = ""
+                            val force = cleanupFailed
                             scope.launch {
                                 try {
-                                    removeServerCascades(context, server, servers.orEmpty())
-                                    removeServerSubscriptions(server, servers.orEmpty())
+                                    if (!force) {
+                                        removeServerCascades(context, server, servers.orEmpty())
+                                        removeServerSubscriptions(server, servers.orEmpty())
+                                    }
                                     serversStore.deleteServer(server.id)
                                     onBack()
                                 } catch (e: kotlinx.coroutines.CancellationException) { throw e }
                                 catch (e: Exception) {
                                     deleteError = e.message ?: "Не удалось проверить каскады на VPS"
+                                    cleanupFailed = true
                                 } finally { deleting = false }
                             }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                    ) { Text("Удалить") }
+                    ) { Text(if (cleanupFailed) "Удалить без очистки" else "Удалить") }
                 },
                 dismissButton = { TextButton(enabled = !deleting, onClick = { showDeleteConfirm = false }) { Text("Отмена") } },
             )

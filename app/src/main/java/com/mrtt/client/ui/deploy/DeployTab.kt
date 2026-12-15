@@ -574,16 +574,23 @@ private suspend fun performDeploy(
             ?.getOrNull(1)
             .orEmpty()
 
+        val dnsError = Regex("""MRTT_DNS_ERROR\|(.{1,200})""").find(output)?.groupValues?.get(1).orEmpty()
         if (output.contains("MRTT_DEPLOY_OK") && certPin.isNotBlank()) {
             status = "success"
             TunnelManager.addDeploySuccessLog("Деплой успешно завершен. Сервис активен.")
             val dnsKey = Regex("""MRTT_DNS_KEY\|([0-9a-f]{32})""").find(output)?.groupValues?.get(1).orEmpty()
-            val dnsError = Regex("""MRTT_DNS_ERROR\|(.{1,200})""").find(output)?.groupValues?.get(1).orEmpty()
             if (dnsError.isNotBlank()) TunnelManager.addDeployErrorLog("MDTT не установлен: $dnsError")
             return@withContext DeployResult(true, adminApiToken, certPin, dnsKey = dnsKey, dnsError = dnsError)
         } else if (installError != null) {
             DeployManager.writeError(installError)
             status = installError
+            return@withContext DeployResult(false, message = status)
+        } else if (dnsError.isNotBlank()) {
+            // check_dns_tunnel / setup_dns_tunnel прерывают установку без
+            // MRTT_DEPLOY_ERROR: раньше их причина подменялась сообщением про
+            // админ-панель или «Сервис MRTT не запустился».
+            DeployManager.writeError("MDTT: $dnsError")
+            status = "MDTT: $dnsError"
             return@withContext DeployResult(false, message = status)
         } else if (output.contains("CreateTUN") && output.contains("operation not permitted")) {
             DeployManager.writeError("Server cannot create TUN: operation not permitted")

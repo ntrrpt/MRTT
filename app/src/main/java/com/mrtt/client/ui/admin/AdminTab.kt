@@ -469,6 +469,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                 saving = true
                 failure = ""
                 scope.launch {
+                    var apiSaved = false
                     try {
                     // expiresAt == 0 — бессрочный пароль: раньше привязка получала 1 день и слетала назавтра.
                     val remaining = if (entry.expiresAt == 0L) 365 else
@@ -486,6 +487,7 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                     if (result is AdminApiClient.Result.Failure) {
                         failure = result.message
                     } else {
+                        apiSaved = true
                         // Ссылка конфига не меняется: меняется только то, какой аккаунт сервер выдаёт этому паролю.
                         if (accounts != bindings[entry.password].orEmpty()) {
                             bindConfigAccounts(context, server, accounts, days ?: remaining, entry.password)
@@ -499,7 +501,14 @@ fun AccessListScreen(server: ManagedServer, servers: List<ManagedServer>, onBack
                         refresh()
                     }
                     } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                    catch (_: Exception) { failure = "Не удалось сохранить конфиг. Проверьте SSH и доступность сервера." }
+                    catch (_: Exception) {
+                        // Название, срок и лимит уже записаны через API: раньше это
+                        // выглядело как полный отказ, а список не перечитывался.
+                        failure = if (apiSaved) {
+                            refresh()
+                            "Название, срок и лимит устройств сохранены, но аккаунты, выход или провайдер не применены. Проверьте SSH и сохраните ещё раз."
+                        } else "Не удалось сохранить конфиг. Проверьте SSH и доступность сервера."
+                    }
                     finally { saving = false }
                 }
             }
@@ -1003,18 +1012,27 @@ private fun ApplyAccountsToAllCard(
             shape = CircleShape, modifier = Modifier.fillMaxWidth(), onClick = {
             busy = true
             scope.launch {
-                message = try {
+                // Итог по каждому конфигу: при обрыве SSH на середине раньше было
+                // неизвестно, какие конфиги уже получили новые аккаунты.
+                val failed = mutableListOf<String>()
+                try {
                     for (entry in configs) {
-                        val days = if (entry.expiresAt == 0L) 365 else
-                            ((entry.expiresAt - System.currentTimeMillis() / 1000 + 86_399) / 86_400).coerceIn(1, 365).toInt()
-                        bindConfigAccounts(context, server, accounts, days, entry.password)
-                        setConfigDefaultProvider(context, server, entry.password, provider)
+                        try {
+                            val days = if (entry.expiresAt == 0L) 365 else
+                                ((entry.expiresAt - System.currentTimeMillis() / 1000 + 86_399) / 86_400).coerceIn(1, 365).toInt()
+                            bindConfigAccounts(context, server, accounts, days, entry.password)
+                            setConfigDefaultProvider(context, server, entry.password, provider)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            failed += entry.label.ifBlank { entry.password.take(6) + "…" }
+                        }
                     }
-                    onApplied()
-                    "Применено к конфигам: ${configs.size}"
-                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                catch (_: Exception) { "Не удалось применить. Проверьте SSH и обновите MRTT на сервере." }
-                finally { busy = false }
+                    if (failed.size < configs.size) onApplied()
+                    message = if (failed.isEmpty()) "Применено к конфигам: ${configs.size}"
+                    else "Применено: ${configs.size - failed.size} из ${configs.size}. Не применено: ${failed.joinToString()}. " +
+                        "Проверьте SSH и обновите MRTT на сервере."
+                } finally { busy = false }
             }
         }) { Text(if (busy) "Применяем…" else "Применить ко всем конфигам") }
         if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodySmall)

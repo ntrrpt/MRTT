@@ -322,8 +322,9 @@ internal fun AccessSubscriptions(server: ManagedServer, servers: List<ManagedSer
                         label = { Text("Срок действия, дней") }, singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         supportingText = { Text(when (val expiry = initial.expiresAt) {
-                            null -> "0 — без собственного срока. Действуют сроки профилей"
-                            0L -> "Бессрочно. Пусто — сохранить текущий срок"
+                            // Сервер не различает 0 и «нет срока» (effectiveExpiryLocked): срок
+                            // берётся из профилей. Узлы подписки получают 0 от основного VPS.
+                            null, 0L -> "0 — без собственного срока. Действуют сроки профилей"
                             else -> "До ${java.text.DateFormat.getDateInstance().format(java.util.Date(expiry * 1000))}. Пусто — сохранить"
                         }) })
                     if (initial.legacy) Text("Старые ссылки используют пароль исходного конфига. Раздайте новую ссылку после переиздания.")
