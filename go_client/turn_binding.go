@@ -327,7 +327,12 @@ func (b *turnBinding) request(ctx context.Context, payload bindingWorkerRequest)
 	}
 	req.Header.Set("Authorization", "Bearer "+b.grant)
 	req.Header.Set("Content-Type", "application/json")
-	return b.client.Do(req)
+	resp, err := b.client.Do(req)
+	if b.dns != nil && ctx.Err() == nil {
+		// Любой HTTP-ответ значит, что туннель жив; сетевой отказ — нет.
+		b.dns.noteResult(endpoint, err == nil)
+	}
+	return resp, err
 }
 
 // mdttStartError — запрос не ушёл: не поднялся сам DNS-туннель.

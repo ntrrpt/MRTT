@@ -59,7 +59,12 @@ func runCascade(ctx context.Context, iface, hook, endpoint, deviceID, passwordFi
 		return err
 	}
 	defer socket.Close()
-	stop := context.AfterFunc(ctx, func() { socket.SetReadDeadline(time.Now()) })
+	// Stop interrupts a blocked write as well as a read; DISCONNECT_RAW below
+	// sets its own write deadline afterwards.
+	stop := context.AfterFunc(ctx, func() {
+		socket.SetReadDeadline(time.Now())
+		socket.SetWriteDeadline(time.Now())
+	})
 	defer stop()
 	conn := &obfsDirectConn{relay: cascadeSocket{socket}, peer: peer, wrapKey: key, cfg: cfg, writeState: state}
 	if err := conn.handshakeFreshWrap(ctx); err != nil {
@@ -79,6 +84,7 @@ func runCascade(ctx context.Context, iface, hook, endpoint, deviceID, passwordFi
 		// Twice: a single lost datagram left the exit sharing downlink with a
 		// dead session until it went stale.
 		for range 2 {
+			socket.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
 			conn.Write([]byte("DISCONNECT_RAW:" + deviceID))
 		}
 	}()
@@ -153,6 +159,9 @@ func runCascade(ctx context.Context, iface, hook, endpoint, deviceID, passwordFi
 			packet = keepalive
 		case packet = <-outgoing:
 		}
+		// A write that cannot leave in a keepalive interval means a dead path:
+		// fail the session instead of stalling keepalives and the TUN reader.
+		socket.SetWriteDeadline(time.Now().Add(keepaliveInterval))
 		if _, err := conn.Write(packet); err != nil {
 			return err
 		}

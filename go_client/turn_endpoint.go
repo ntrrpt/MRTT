@@ -166,6 +166,28 @@ func (c *connectedUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) { return c
 // потока. Нужен на сетях (замечено на Ростелекоме), где UDP до TURN-relay
 // душится, а TCP проходит — сравни github.com/anton48/vk-turn-proxy-ios,
 // который к той же VK/OK TURN-инфре по умолчанию ходит через TCP.
+// dialPreferIPv4 — для имени с A и AAAA сначала IPv4, затем IPv6. Обычный
+// Dial сортирует адреса по RFC 6724 (IPv6 первым), а для UDP не проверяет
+// достижимость: на сети с неработающим IPv6 все потоки уходили на AAAA и
+// падали по таймауту Allocate при рабочем IPv4. Peer и RequestedAddressFamily
+// тоже IPv4, так что IPv4 — ожидаемое семейство.
+func dialPreferIPv4(ctx context.Context, network, addr string,
+	dial func(ctx context.Context, network, addr string) (net.Conn, error)) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || net.ParseIP(strings.Trim(host, "[]")) != nil {
+		return dial(ctx, network, addr)
+	}
+	c, err4 := dial(ctx, network+"4", addr)
+	if err4 == nil || ctx.Err() != nil {
+		return c, err4
+	}
+	c, err6 := dial(ctx, network+"6", addr)
+	if err6 != nil {
+		return nil, err4
+	}
+	return c, nil
+}
+
 func dialTURNConn(ctx context.Context, t turnTarget) (net.PacketConn, io.Closer, error) {
 	d := net.Dialer{Timeout: turnDialTimeout}
 	if t.Transport == turnTransportTCP {
@@ -173,16 +195,16 @@ func dialTURNConn(ctx context.Context, t turnTarget) (net.PacketConn, io.Closer,
 		var err error
 		if t.TLS {
 			tlsDialer := tls.Dialer{NetDialer: &d, Config: &tls.Config{MinVersion: tls.VersionTLS12, ServerName: t.TLSName}}
-			c, err = tlsDialer.DialContext(ctx, "tcp", t.Addr)
+			c, err = dialPreferIPv4(ctx, "tcp", t.Addr, tlsDialer.DialContext)
 		} else {
-			c, err = d.DialContext(ctx, "tcp", t.Addr)
+			c, err = dialPreferIPv4(ctx, "tcp", t.Addr, d.DialContext)
 		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("подключение TURN TCP: %w", err)
 		}
 		return turn.NewSTUNConn(c), c, nil
 	}
-	socket, err := d.DialContext(ctx, "udp", t.Addr)
+	socket, err := dialPreferIPv4(ctx, "udp", t.Addr, d.DialContext)
 	if err != nil {
 		return nil, nil, fmt.Errorf("подключение TURN UDP: %w", err)
 	}

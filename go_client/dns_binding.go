@@ -37,8 +37,35 @@ type dnsTunnel struct {
 	mu        sync.Mutex
 	endpoint  string
 	childDone <-chan struct{}
+	kill      func()
+	failures  int
 	retryAt   time.Time
 	announced string
+}
+
+// mdttStallFailures — сколько запросов подряд через живой MDTT могут не
+// получить ответа, прежде чем клиент MDTT перезапускается. Процесс может
+// остаться жив с мёртвой DNS-сессией (смена сети, перезапуск mdtt-server),
+// и раньше все запросы уходили в него до перезапуска всего клиента.
+const mdttStallFailures = 2
+
+// noteResult учитывает исход запроса через туннель endpoint.
+func (t *dnsTunnel) noteResult(endpoint string, ok bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.endpoint != endpoint {
+		return // туннель уже перезапущен
+	}
+	if ok {
+		t.failures = 0
+		return
+	}
+	if t.failures++; t.failures >= mdttStallFailures && t.kill != nil {
+		log.Printf("[MDTT] Туннель не отвечает (%d запроса подряд) — перезапускаю MDTT", t.failures)
+		t.kill()
+		t.kill = nil
+		t.failures = 0
+	}
 }
 
 // loadDNSTunnel reads the tunnel from the binding environment; nil when the
@@ -224,6 +251,8 @@ func (t *dnsTunnel) start(ctx context.Context) (string, error) {
 		log.Printf("[MDTT] Туннель для выдачи TURN поднят через %s (%d DNS-серверов)", t.domain, len(t.resolvers)+len(t.upstreams))
 		t.endpoint = "https://" + address + "/api/turn-binding"
 		t.childDone = done
+		t.failures = 0
+		t.kill = func() { _ = cmd.Process.Kill() }
 		return t.endpoint, nil
 	case <-done:
 		return "", errors.New("MDTT завершился до запуска локального сервера")
