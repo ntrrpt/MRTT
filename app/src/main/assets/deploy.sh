@@ -391,7 +391,12 @@ fw_cleanup_mrtt_rules() {
     # цепочки и таблицы, а с ними и настоящий отказ чтения или удаления.
     if command -v iptables >/dev/null 2>&1; then
         for table in filter nat mangle; do
-            listed=$(iptables -w -t "$table" -S 2>/dev/null) || return 1
+            if ! listed=$(iptables -w -t "$table" -S 2>&1); then
+                # Таблицы нет в ядре (LXC/OpenVZ без iptable_mangle) — значит,
+                # и правил MRTT в ней нет. Иной отказ чтения — ошибка уборки.
+                grep -qiE "table does not exist|can't initialize iptables table" <<<"$listed" && continue
+                return 1
+            fi
             if grep -Eq -- "--comment \"?($IPT_COMMENT|MRTT_RAW_MANAGED|$IPT_MIRROR_COMMENT)\"?( |\$)" <<<"$listed"; then
                 return 1
             fi
