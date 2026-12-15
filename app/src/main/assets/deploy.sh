@@ -1093,6 +1093,7 @@ start_mrtt() {
 
 # ─── Команда: uninstall ──────────────────────────────────────────────────────
 do_uninstall() {
+    local cleanup_failed=0
     log_step "Удаление MRTT..."
 
     systemctl stop mrtt 2>/dev/null || true
@@ -1134,7 +1135,9 @@ do_uninstall() {
     rmdir /etc/systemd/system/mrtt.service.d 2>/dev/null || true
     systemctl daemon-reload
 
-    fw_cleanup_mrtt_rules
+    # Остальное убираем и при ошибке, но удаление не считается успешным:
+    # правила фаервола MRTT остались бы на VPS незаметно.
+    fw_cleanup_mrtt_rules || cleanup_failed=1
 
     remove_dns_tunnel
     rm -rf /etc/mdtt
@@ -1143,6 +1146,10 @@ do_uninstall() {
     rm -f /etc/sysctl.d/99-mrtt.conf
     sysctl --system >/dev/null 2>&1 || true
 
+    if [ "$cleanup_failed" = 1 ]; then
+        log_warn "MRTT удалён, но правила фаервола MRTT снять не удалось"
+        return 1
+    fi
     log_info "MRTT удалён. База доступа сохранена: ${MRTT_CONFIG_DIR}/${MRTT_ACCESS_DB}"
 }
 
@@ -1220,13 +1227,15 @@ main() {
         die "Новый бинарник не запускается на этом VPS"
     fi
     stage_current_upgrade
+    # Первая установка отмечается до Docker: его сбой тоже убирается.
+    if [ -z "$upgrade_backup" ]; then
+        fresh_ip_forward=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || true)
+        fresh_install_started=1
+    fi
     if [ "$USE_DOCKER" = 1 ]; then setup_docker_runtime; fi
 
     if [ -n "$upgrade_backup" ]; then
         upgrade_started=1
-    else
-        fresh_ip_forward=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || true)
-        fresh_install_started=1
     fi
     mrtt_cleanup || die "Не удалось подготовить прежнюю установку к обновлению"
     setup_sysctl
