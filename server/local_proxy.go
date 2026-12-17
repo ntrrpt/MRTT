@@ -20,6 +20,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+    "os"
 
 	"golang.org/x/sys/unix"
 )
@@ -524,7 +525,12 @@ func socksUDPPayload(packet []byte) ([]byte, bool) {
 
 // socksDial connects to the profile's SOCKS5 and authenticates.
 func socksDial(profile *localProxyProfile) (net.Conn, error) {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort("xray", strconv.Itoa(profile.Port)), socksTimeout)
+	host, ok := os.LookupEnv("MRTT_SOCKS5_HOST")
+	if !ok {
+		host = "localhost"
+	}
+
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(profile.Port)), socksTimeout)
 	if err != nil {
 		return nil, err
 	}
