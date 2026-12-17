@@ -87,21 +87,25 @@ func (p *localProxy) apply(profile *localProxyProfile) error {
 	if noNAT {
 		return errLocalProxyUnsupported
 	}
-	control, err := socksDial(profile)
-	if err != nil {
-		p.err = fmt.Sprintf("SOCKS5: не удалось подключиться или пройти авторизацию: %v", err)
-		return errors.New(p.err)
+
+	if _, ok := os.LookupEnv("MRTT_SOCKS5_SKIP_CHECK"); !ok {
+		control, err := socksDial(profile)
+		if err != nil {
+			p.err = fmt.Sprintf("SOCKS5: не удалось подключиться или пройти авторизацию: %v", err)
+			return errors.New(p.err)
+		}
+		relay, err := socksRequest(control, 3, netip.AddrPortFrom(netip.IPv4Unspecified(), 0))
+		control.Close()
+		if err != nil {
+			p.err = fmt.Sprintf("SOCKS5: UDP ASSOCIATE: %v", err)
+			return errors.New(p.err)
+		}
+		if _, port, err := net.SplitHostPort(relay); err != nil || port == "0" {
+			p.err = "SOCKS5: не выдан UDP-порт"
+			return errors.New(p.err)
+		}
 	}
-	relay, err := socksRequest(control, 3, netip.AddrPortFrom(netip.IPv4Unspecified(), 0))
-	control.Close()
-	if err != nil {
-		p.err = fmt.Sprintf("SOCKS5: UDP ASSOCIATE: %v", err)
-		return errors.New(p.err)
-	}
-	if _, port, err := net.SplitHostPort(relay); err != nil || port == "0" {
-		p.err = "SOCKS5: не выдан UDP-порт"
-		return errors.New(p.err)
-	}
+
 	if !p.started {
 		if err := p.listen(); err != nil {
 			p.err = err.Error()
